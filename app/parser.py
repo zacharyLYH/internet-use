@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
+from app.text import strip_text
 from app.urls import canonical_url, parse_http_url
 
 
@@ -26,8 +27,8 @@ def parse_search_response(search_response: Mapping[str, Any]) -> list[SearchHit]
         if not isinstance(item, Mapping):
             continue
 
-        title = _text(item.get("title"))
-        url = _text(item.get("url"))
+        title = strip_text(item.get("title"))
+        url = strip_text(item.get("url"))
         parsed = parse_http_url(url)
         if not title or parsed is None or not parsed.hostname:
             continue
@@ -37,24 +38,22 @@ def parse_search_response(search_response: Mapping[str, Any]) -> list[SearchHit]
             continue
         seen.add(key)
 
-        published = _text(item.get("publishedDate")) or _text(item.get("pubdate"))
+        published = strip_text(item.get("publishedDate")) or strip_text(
+            item.get("pubdate")
+        )
         hits.append(
             {
                 "title": title,
                 "url": url,
-                "snippet": _text(item.get("content")),
+                "snippet": strip_text(item.get("content")),
                 "engines": _engines(item),
-                "category": _text(item.get("category")),
+                "category": strip_text(item.get("category")),
                 "score": _float(item.get("score")),
                 "published": published or None,
             }
         )
 
     return hits
-
-
-def _text(value: object) -> str:
-    return value.strip() if isinstance(value, str) else ""
 
 
 def _float(value: object) -> float:

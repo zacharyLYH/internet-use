@@ -53,6 +53,10 @@ curl -sS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 Trace events go to `data/traces.sqlite3`; fetched HTML and audio are not stored. `request.started` records the URL or query, and the `http.*`, `media.*`, `fetch.*`, and `extraction.*` events show which transport produced each page.
 
+Each request also writes one log line per stage (`search`, `http`, `fetch`, `clean`, `media`, `stt`, `relevance`) with `duration_ms`, and the orchestrator closes with `request finished request_id=... outcome=... pages=... elapsed_ms=...` (or `request failed request_id=... error=...`). That is enough to tell from the log alone which transport served a page and where the time went.
+
+`counts` in the response summarises the pages: `selected` (attempted), `fetched` (a transport answered), `extracted`, `empty`, `failed`, `transcribed`.
+
 ## Configuration
 
 | Variable | Default |

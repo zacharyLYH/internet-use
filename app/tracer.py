@@ -85,8 +85,28 @@ def close_tracer() -> None:
 def write_events(
     request_id: UUID | str, events: Sequence[TraceEvent]
 ) -> None:
-    for event in events:
-        write_event(event.event_type, request_id, event.details)
+    """Append events in one transaction, so a stage costs a single commit."""
+    if not events:
+        return
+    rows = [
+        (
+            str(request_id),
+            event.event_type,
+            json.dumps(event.details, separators=(",", ":"), ensure_ascii=False),
+        )
+        for event in events
+    ]
+    with _lock:
+        connection = _require_connection()
+        try:
+            connection.executemany(
+                "INSERT INTO trace_events (request_id, event_type, details_json)"
+                " VALUES (?, ?, ?)",
+                rows,
+            )
+            connection.commit()
+        except sqlite3.Error as exc:
+            raise TraceError("trace write failed") from exc
 
 
 def write_event(
@@ -94,17 +114,10 @@ def write_event(
     request_id: UUID | str,
     details: Mapping[str, Any],
 ) -> None:
-    payload = json.dumps(dict(details), separators=(",", ":"), ensure_ascii=False)
-    with _lock:
-        connection = _connection
-        if connection is None:
-            raise TraceError("tracer is not initialized")
-        try:
-            connection.execute(
-                "INSERT INTO trace_events (request_id, event_type, details_json)"
-                " VALUES (?, ?, ?)",
-                (str(request_id), event_type, payload),
-            )
-            connection.commit()
-        except sqlite3.Error as exc:
-            raise TraceError("trace write failed") from exc
+    write_events(request_id, (TraceEvent(event_type, dict(details)),))
+
+
+def _require_connection() -> sqlite3.Connection:
+    if _connection is None:
+        raise TraceError("tracer is not initialized")
+    return _connection

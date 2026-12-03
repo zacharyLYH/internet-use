@@ -27,6 +27,8 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from app import stt
+from app.text import one_line, strip_text
+from app.timing import elapsed_ms
 from app.urls import host_matches, parse_http_url
 
 MEDIA_DOMAINS = frozenset(
@@ -147,54 +149,20 @@ def transcribe_media(
         return MediaFailure(url, exc.code, exc.message)
 
     metadata = _metadata(url, info)
-    if bool(info.get("is_live")):
-        return _metadata_only(
-            metadata,
-            "skipped",
-            "media_live_unsupported",
-            "Live streams are not transcribed.",
-        )
-    if metadata.duration_s is not None and metadata.duration_s > max_duration_s:
-        return _metadata_only(
-            metadata,
-            "skipped",
-            "media_too_long",
-            f"Media is longer than {max_duration_s} seconds.",
-        )
-    if not stt.is_configured():
-        return _metadata_only(
-            metadata,
-            "skipped",
-            "stt_not_configured",
-            "STT endpoint is not configured.",
-        )
+    skip = _skip_reason(info, metadata, max_duration_s)
+    if skip is not None:
+        return _metadata_only(metadata, "skipped", *skip)
 
-    with tempfile.TemporaryDirectory(prefix="internet-use-media-") as tmp:
-        workdir = Path(tmp)
-        text = _fetch_subtitle_text(info, language_hint, timeout_s)
-        source: TranscriptSource = "subtitles"
-        if not text:
-            source = "stt"
-            try:
-                audio = _download_audio(url, workdir, timeout_s)
-                upload = _normalize_audio(audio, workdir, timeout_s)
-            except MediaError as exc:
-                return _metadata_only(
-                    metadata, "failed", exc.code, exc.message
-                )
-            outcome = stt.transcribe_audio(
-                upload, timeout_s=timeout_s, language_hint=language_hint
+    text = _fetch_subtitle_text(info, language_hint, timeout_s)
+    source: TranscriptSource = "subtitles"
+    if not text:
+        source = "stt"
+        try:
+            text = _stt_text(url, timeout_s, language_hint)
+        except MediaError as exc:
+            return _metadata_only(
+                metadata, _state_for(exc.code), exc.code, exc.message
             )
-            if isinstance(outcome, stt.TranscriptionFailure):
-                state: TranscriptState = (
-                    "unavailable"
-                    if outcome.error_code == "stt_empty_transcript"
-                    else "failed"
-                )
-                return _metadata_only(
-                    metadata, state, outcome.error_code, outcome.message
-                )
-            text = outcome.text
 
     transcript = _clip(text)
     logger.info(
@@ -202,7 +170,7 @@ def transcribe_media(
         url,
         source,
         len(transcript),
-        int((time.monotonic() - started) * 1000),
+        elapsed_ms(started),
     )
     return MediaSuccess(
         metadata=metadata,
@@ -210,6 +178,42 @@ def transcribe_media(
         transcript_source=source,
         transcript_state="extracted",
     )
+
+
+def _skip_reason(
+    info: dict[str, Any], metadata: MediaMetadata, max_duration_s: int
+) -> tuple[str, str] | None:
+    """Why this media will not be transcribed, or None to carry on."""
+    if bool(info.get("is_live")):
+        return "media_live_unsupported", "Live streams are not transcribed."
+    if metadata.duration_s is not None and metadata.duration_s > max_duration_s:
+        return "media_too_long", f"Media is longer than {max_duration_s} seconds."
+    return None
+
+
+def _state_for(code: str) -> TranscriptState:
+    """Transcript state implied by an error code."""
+    if code == "stt_not_configured":
+        return "skipped"
+    if code == "stt_empty_transcript":
+        return "unavailable"
+    return "failed"
+
+
+def _stt_text(url: str, timeout_s: float, language_hint: str | None) -> str:
+    """Download, normalise, and transcribe the audio. Raises MediaError."""
+    if not stt.is_configured():
+        raise MediaError("stt_not_configured", "STT endpoint is not configured.")
+    with tempfile.TemporaryDirectory(prefix="internet-use-media-") as tmp:
+        workdir = Path(tmp)
+        audio = _download_audio(url, workdir, timeout_s)
+        upload = _normalize_audio(audio, workdir, timeout_s)
+        outcome = stt.transcribe_audio(
+            upload, timeout_s=timeout_s, language_hint=language_hint
+        )
+    if isinstance(outcome, stt.TranscriptionFailure):
+        raise MediaError(outcome.error_code, outcome.message)
+    return outcome.text
 
 
 def _metadata_only(
@@ -233,13 +237,12 @@ def _metadata(url: str, info: dict[str, Any]) -> MediaMetadata:
     duration_s = int(duration) if isinstance(duration, (int, float)) else None
     return MediaMetadata(
         requested_url=url,
-        final_url=_text(info.get("webpage_url")) or url,
-        title=_one_line(info.get("title")),
-        description=_text(info.get("description")),
+        final_url=strip_text(info.get("webpage_url")) or url,
+        title=one_line(info.get("title")),
+        description=strip_text(info.get("description")),
         duration_s=duration_s,
-        uploader=_one_line(info.get("uploader"))
-        or _one_line(info.get("channel")),
-        platform=_one_line(info.get("extractor_key")) or _host(url),
+        uploader=one_line(info.get("uploader")) or one_line(info.get("channel")),
+        platform=one_line(info.get("extractor_key")) or _host(url),
     )
 
 
@@ -467,7 +470,7 @@ def _join_caption_lines(lines: list[str]) -> str:
 
 
 def _clip(text: str) -> str:
-    cleaned = " ".join(text.split())
+    cleaned = one_line(text)
     if len(cleaned) <= MAX_TRANSCRIPT_CHARS:
         return cleaned
     clipped = cleaned[:MAX_TRANSCRIPT_CHARS]
@@ -481,14 +484,6 @@ def _clean_error(exc: BaseException) -> str:
     text = ANSI_ESCAPE.sub("", str(exc)).strip()
     text = text.removeprefix("ERROR: ").strip()
     return text[:300] or "Media extraction failed."
-
-
-def _text(value: object) -> str:
-    return value.strip() if isinstance(value, str) else ""
-
-
-def _one_line(value: object) -> str:
-    return " ".join(value.split()) if isinstance(value, str) else ""
 
 
 def _host(url: str) -> str | None:

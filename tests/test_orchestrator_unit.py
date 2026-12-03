@@ -291,7 +291,6 @@ def test_nonretryable_fetch_failure_is_not_retried(
     assert attempts == ["https://example.com/a"]
     assert response.outcome == "completed_with_errors"
     assert response.counts.failed == 1
-    assert response.counts.not_attempted == 0
     assert response.pages[0].error is not None
     assert response.pages[0].error.code == "unsupported_content_type"
     assert [event for event, _ in read_trace_events(trace_db, request_id)][-2:] == [

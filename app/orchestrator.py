@@ -14,6 +14,7 @@ from app.fetcher import fetch_target_page
 from app.httpfetch import extract_http_text
 from app.media import transcribe_media
 from app.pipeline import (
+    CleanPage,
     ExecutableAction,
     ExtractRequest,
     ExtractResponse,
@@ -41,9 +42,9 @@ from app.pipeline import (
 )
 from app.relevance import select_relevant_hits
 from app.search import SearchError, fetch_search_response
+from app.timing import elapsed_ms
 from app.tracer import (
     TraceError,
-    TraceEvent,
     request_event,
     trace_event,
     write_events,
@@ -81,29 +82,54 @@ class Orchestrator:
     def run(self, request_id: UUID, request: ExtractRequest) -> ExtractResponse:
         started = time.monotonic()
         transition = start_pipeline(request_id, request, self._config)
-        self._emit(request_id, transition.events)
-        state = transition.state
-        action = transition.action
+        write_events(request_id, transition.events)
+        state, action = transition.state, transition.action
 
         while True:
             if isinstance(action, Finish):
                 result = build_response(state)
-                done = request_event(
-                    result.outcome,
-                    outcome=result.outcome,
-                    counts=result.counts.model_dump(),
-                    elapsed_ms=_elapsed_ms(started),
+                duration_ms = elapsed_ms(started)
+                write_events(
+                    request_id,
+                    (
+                        request_event(
+                            result.outcome,
+                            outcome=result.outcome,
+                            counts=result.counts.model_dump(),
+                            elapsed_ms=duration_ms,
+                        ),
+                    ),
                 )
-                self._emit(request_id, (done,))
+                logger.info(
+                    "request finished request_id=%s outcome=%s pages=%d"
+                    " extracted=%d failed=%d elapsed_ms=%d",
+                    request_id,
+                    result.outcome,
+                    result.counts.selected,
+                    result.counts.extracted,
+                    result.counts.failed,
+                    duration_ms,
+                )
                 return result
 
             if isinstance(action, Fail):
-                failed = request_event(
-                    "failed",
-                    error_code=action.error.code,
-                    elapsed_ms=_elapsed_ms(started),
+                duration_ms = elapsed_ms(started)
+                write_events(
+                    request_id,
+                    (
+                        request_event(
+                            "failed",
+                            error_code=action.error.code,
+                            elapsed_ms=duration_ms,
+                        ),
+                    ),
                 )
-                self._emit(request_id, (failed,))
+                logger.warning(
+                    "request failed request_id=%s error=%s elapsed_ms=%d",
+                    request_id,
+                    action.error.code,
+                    duration_ms,
+                )
                 raise action.error
 
             if isinstance(action, Pause):
@@ -111,12 +137,10 @@ class Orchestrator:
                 action = action.next_action
                 continue
 
-            self._emit(request_id, (action_started_event(state, action),))
-
+            write_events(request_id, (action_started_event(state, action),))
             transition = self._execute(state, action)
-            self._emit(request_id, transition.events)
-            state = transition.state
-            action = transition.action
+            write_events(request_id, transition.events)
+            state, action = transition.state, transition.action
 
     def _execute(
         self,
@@ -140,14 +164,6 @@ class Orchestrator:
             )
             return fetch_finished(state, action, outcome, self._config)
 
-        if isinstance(action, FilterHits):
-            selection = select_relevant_hits(
-                state.query_text,
-                state.hits,
-                timeout_s=self._config.llm_filter_timeout_s,
-            )
-            return relevance_finished(state, selection)
-
         if isinstance(action, HttpText):
             http_outcome = extract_http_text(
                 action.url, timeout_s=self._config.http_timeout_s
@@ -163,24 +179,42 @@ class Orchestrator:
             )
             return media_finished(state, action, media_outcome)
 
-        raw_html = action.snapshot.raw_page_html
-        cleaned = clean_to_markdown(raw_html, action.snapshot.final_url)
-        return clean_finished(state, action, cleaned)
+        if isinstance(action, CleanPage):
+            cleaned = clean_to_markdown(
+                action.snapshot.raw_page_html, action.snapshot.final_url
+            )
+            return clean_finished(state, action, cleaned)
+
+        if isinstance(action, FilterHits):
+            selection = select_relevant_hits(
+                state.query_text,
+                state.hits,
+                timeout_s=self._config.llm_filter_timeout_s,
+            )
+            return relevance_finished(state, selection)
+
+        raise TypeError(f"unsupported action: {type(action).__name__}")
 
     def _sleep(self, pause: Pause) -> None:
         if pause.kind == "retry":
             time.sleep(self._config.retry_backoff_s * pause.attempt)
         elif self._config.page_delay_max_s > 0:
-            delay = random.uniform(
-                self._config.page_delay_min_s, self._config.page_delay_max_s
+            time.sleep(
+                random.uniform(
+                    self._config.page_delay_min_s, self._config.page_delay_max_s
+                )
             )
-            time.sleep(delay)
-
-    def _emit(self, request_id: UUID, events: tuple[TraceEvent, ...]) -> None:
-        write_events(request_id, events)
 
 
 class RequestQueue:
+    """Single-worker queue with a bounded wait for the caller.
+
+    ``submit`` blocks until the worker starts the job (or the wait expires), so
+    the HTTP layer never waits longer than ``wait_s``. A job that starts late is
+    marked cancelled and the worker discards it, which is why both a ``started``
+    and a ``cancelled`` event are tracked.
+    """
+
     def __init__(
         self,
         orchestrator: Orchestrator,
@@ -295,6 +329,3 @@ class RequestQueue:
             job.future.set_exception(QueueExpiredError("queue wait expired"))
         return True
 
-
-def _elapsed_ms(started: float) -> int:
-    return int((time.monotonic() - started) * 1000)

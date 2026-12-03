@@ -17,6 +17,8 @@ from typing import Literal
 
 import httpx
 
+from app.timing import elapsed_ms
+
 DEFAULT_TIMEOUT_S = 300.0
 
 
@@ -93,17 +95,14 @@ def transcribe_audio(
 
     started = time.monotonic()
     try:
+        content_type = CONTENT_TYPES.get(
+            path.suffix.lower(), "application/octet-stream"
+        )
         with path.open("rb") as handle:
             response = _get_client().post(
                 f"{STT_BASE_URL}/audio/transcriptions",
                 headers={"Authorization": f"Bearer {STT_API_KEY}"},
-                files={
-                    "file": (
-                        path.name,
-                        handle,
-                        CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream"),
-                    )
-                },
+                files={"file": (path.name, handle, content_type)},
                 data=_form_data(language_hint),
                 timeout=timeout_s,
             )
@@ -140,7 +139,7 @@ def transcribe_audio(
     logger.info(
         "stt completed chars=%d duration_ms=%d",
         len(text),
-        int((time.monotonic() - started) * 1000),
+        elapsed_ms(started),
     )
     return TranscriptionSuccess(text)
 

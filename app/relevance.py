@@ -9,6 +9,8 @@ from typing import Any, Literal
 import httpx
 
 from app.parser import SearchHit
+from app.text import one_line
+from app.timing import elapsed_ms
 from app.urls import url_key
 
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
@@ -112,7 +114,7 @@ def select_relevant_hits(
         len(candidates),
         len(keep),
         len(candidates) - len(keep),
-        int((time.monotonic() - started) * 1000),
+        elapsed_ms(started),
     )
     return RelevanceSelection(frozenset(keep))
 
@@ -249,7 +251,7 @@ def _user_prompt(query: str, hits: Sequence[SearchHit]) -> str:
 
 
 def _clip(text: str) -> str:
-    return " ".join(text.split())[:MAX_SNIPPET_CHARS]
+    return one_line(text)[:MAX_SNIPPET_CHARS]
 
 
 def _get_client() -> httpx.Client:
@@ -257,6 +259,4 @@ def _get_client() -> httpx.Client:
     if _client is None:
         _client = httpx.Client(timeout=DEFAULT_TIMEOUT_S, follow_redirects=True)
     return _client
-
-
 

@@ -22,6 +22,7 @@ from patchright.sync_api import (
     sync_playwright,
 )
 
+from app.timing import elapsed_ms
 from app.urls import parse_http_url
 
 ErrorCode = Literal[
@@ -85,7 +86,8 @@ SETTLE_TIMEOUT_S = float(os.getenv("SETTLE_TIMEOUT_S", "8"))
 TOTAL_TIMEOUT_S = float(os.getenv("TOTAL_TIMEOUT_S", "30"))
 CHALLENGE_WAIT_S = float(os.getenv("CHALLENGE_WAIT_S", "5"))
 
-_HTML_TYPES = {"text/html", "application/xhtml+xml"}
+HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
+
 _CHALLENGE_MARKERS = (
     "access denied",
     "are you a robot",
@@ -148,7 +150,7 @@ class Browser:
             host,
             detail,
             ",".join(outcome.warnings),
-            int((time.monotonic() - started) * 1000),
+            elapsed_ms(started),
         )
         return outcome
 
@@ -261,7 +263,7 @@ class Browser:
                 return _failure(requested, "blocked_destination")
 
             content_type = _content_type(response)
-            if content_type and content_type not in _HTML_TYPES:
+            if content_type and content_type not in HTML_CONTENT_TYPES:
                 return _failure(requested, "unsupported_content_type")
 
             settle = self._settle(page, started, total_timeout_s)
@@ -269,10 +271,12 @@ class Browser:
                 return _failure(requested, "response_too_large")
             if timed_out or settle == "timeout":
                 warnings.add("render_timeout")
-            if _looks_like_challenge(page.title(), page.content()):
-                self._wait_for_challenge(page, started, total_timeout_s)
             html = page.content()
             title = page.title()
+            if _looks_like_challenge(title, html):
+                self._wait_for_challenge(page, started, total_timeout_s)
+                html = page.content()
+                title = page.title()
             text_length = _text_length(page)
             if text_length == 0:
                 warnings.add("empty_render")
@@ -382,12 +386,14 @@ def _failure(url: str, code: ErrorCode) -> FetchFailure:
 
 
 def _initial_error(parsed: SplitResult, allow_private: bool) -> ErrorCode | None:
+    """Resolve the host once: a DNS failure and a blocked address differ."""
     host = parsed.hostname
     if host is None:
         return "invalid_url"
-    if not _resolve(host):
+    addresses = _resolve(host)
+    if not addresses:
         return "network_error"
-    if _host_allowed(host, allow_private, {}):
+    if all(_ip_allowed(address, allow_private) for address in addresses):
         return None
     return "blocked_destination"
 
@@ -405,10 +411,7 @@ def is_public_http_url(url: str) -> bool:
     Used by the plain HTTP transport, which does not go through the browser's
     request interception and therefore needs its own guard.
     """
-    parsed = parse_http_url(url)
-    if parsed is None or parsed.hostname is None:
-        return False
-    return _host_allowed(parsed.hostname, False, {})
+    return _url_allowed(url, False, {})
 
 
 def _host_allowed(host: str, allow_private: bool, cache: dict[str, bool]) -> bool:
@@ -454,7 +457,9 @@ def _ip_allowed(value: str, allow_private: bool) -> bool:
 
 
 def _nav_error_code(exc: Error) -> ErrorCode:
-    return "redirect_error" if "ERR_TOO_MANY_REDIRECTS" in str(exc).upper() else "network_error"
+    if "ERR_TOO_MANY_REDIRECTS" in str(exc).upper():
+        return "redirect_error"
+    return "network_error"
 
 
 def _nav_timeout_ms(configured_ms: int, total_timeout_s: float) -> int:
@@ -475,8 +480,9 @@ def _html_length(page: Page) -> int:
 
 
 def _text_length(page: Page) -> int:
+    script = "document.body ? document.body.innerText.trim().length : 0"
     try:
-        return int(page.evaluate("document.body ? document.body.innerText.trim().length : 0"))
+        return int(page.evaluate(script))
     except (Error, ValueError):
         return 0
 

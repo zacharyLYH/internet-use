@@ -149,57 +149,58 @@ def create_app(
     ) -> Response:
         request_id = uuid4()
         request.state.request_id = request_id
-        client_ip = request.client.host if request.client else ""
-        ingress_details = {
-            "method": request.method,
-            "path": request.url.path,
-            "source_ip": client_ip,
-            "user_agent": request.headers.get("user-agent", "")[:300],
-        }
-        if not await _record_event(request_id, "api.ingress", ingress_details):
-            return _trace_unavailable(request_id)
+        failure = await _record(
+            request_id,
+            "api.ingress",
+            {
+                "method": request.method,
+                "path": request.url.path,
+                "source_ip": request.client.host if request.client else "",
+                "user_agent": request.headers.get("user-agent", "")[:300],
+            },
+        )
+        if failure is not None:
+            return failure
 
         if request.url.path == "/health":
             response = await call_next(request)
             response.headers["X-Request-ID"] = str(request_id)
             return response
 
-        length_header = request.headers.get("content-length")
-        if length_header is not None:
-            limit = (
-                resolved.max_audio_bytes
-                if request.url.path == "/v1/audio/transcriptions"
-                else resolved.max_request_bytes
+        limit = (
+            resolved.max_audio_bytes
+            if request.url.path == "/audio/transcriptions"
+            or request.url.path == "/v1/audio/transcriptions"
+            else resolved.max_request_bytes
+        )
+        if _body_too_large(request.headers.get("content-length"), limit):
+            failure = await _record(
+                request_id, "request.rejected", {"reason": "body_too_large"}
             )
-            try:
-                too_large = int(length_header) > limit
-            except ValueError:
-                too_large = False
-            if too_large:
-                if not await _record_event(
-                    request_id,
-                    "request.rejected",
-                    {"reason": "body_too_large"},
-                ):
-                    return _trace_unavailable(request_id)
-                return _error_response(
-                    413, request_id, "request_too_large", "Request body is too large."
-                )
+            if failure is not None:
+                return failure
+            return _error_response(
+                413, request_id, "request_too_large", "Request body is too large."
+            )
 
-        authorization = request.headers.get("authorization")
-        if not is_authorized(authorization, request.app.state.api_keys):
-            if not await _record_event(
+        authorized = is_authorized(
+            request.headers.get("authorization"), request.app.state.api_keys
+        )
+        if not authorized:
+            failure = await _record(
                 request_id,
                 "api.auth_rejected",
                 {"reason": "missing_or_invalid"},
-            ):
-                return _trace_unavailable(request_id)
+            )
+            if failure is not None:
+                return failure
             return _error_response(
                 401, request_id, "unauthorized", "A valid API key is required."
             )
 
-        if not await _record_event(request_id, "api.auth_succeeded", {}):
-            return _trace_unavailable(request_id)
+        failure = await _record(request_id, "api.auth_succeeded", {})
+        if failure is not None:
+            return failure
 
         try:
             response = await call_next(request)
@@ -222,8 +223,9 @@ def create_app(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
         request_id = _request_id(request)
-        if not await _record_event(request_id, "request.validation_failed", {}):
-            return _trace_unavailable(request_id)
+        failure = await _record(request_id, "request.validation_failed", {})
+        if failure is not None:
+            return failure
         return _error_response(
             400, request_id, "invalid_request", "Request body is invalid."
         )
@@ -342,12 +344,20 @@ def _submit(request: Request, payload: ExtractRequest) -> ExtractResponse:
 
 
 def _extract_request_from_chat(payload: ChatCompletionRequest) -> ExtractRequest:
+    """Treat a chat message as a URL when it looks like one, else a query.
+
+    The per-request overrides are only passed when the caller set them, so the
+    defaults stay owned by ExtractRequest.
+    """
     text = _chat_text(payload)
-    max_results = payload.max_results or 5
-    max_pages = payload.max_pages or 3
+    overrides = {
+        name: value
+        for name in ("max_results", "max_pages")
+        if (value := getattr(payload, name)) is not None
+    }
     if is_valid_http_url(text):
-        return ExtractRequest(url=text, max_results=max_results, max_pages=max_pages)
-    return ExtractRequest(query=text, max_results=max_results, max_pages=max_pages)
+        return ExtractRequest(url=text, **overrides)
+    return ExtractRequest(query=text, **overrides)
 
 
 def _chat_text(payload: ChatCompletionRequest) -> str:
@@ -380,14 +390,24 @@ def _request_id(request: Request) -> UUID:
     return value if isinstance(value, UUID) else uuid4()
 
 
-async def _record_event(
+async def _record(
     request_id: UUID, event_type: str, details: Mapping[str, object]
-) -> bool:
+) -> JSONResponse | None:
+    """Write one trace event, or return the 503 to send when tracing is down."""
     try:
         await run_in_threadpool(write_event, event_type, request_id, details)
     except TraceError:
+        return _trace_unavailable(request_id)
+    return None
+
+
+def _body_too_large(length_header: str | None, limit: int) -> bool:
+    if length_header is None:
         return False
-    return True
+    try:
+        return int(length_header) > limit
+    except ValueError:
+        return False
 
 
 def _trace_unavailable(request_id: UUID) -> JSONResponse:

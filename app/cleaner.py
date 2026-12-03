@@ -8,6 +8,7 @@ from trafilatura import extract
 from trafilatura.deduplication import LRUCache
 
 from app.linkfilter import classify_link
+from app.timing import elapsed_ms
 from app.urls import is_valid_http_url
 
 MAX_MARKDOWN_CHARS = 20_000
@@ -63,20 +64,20 @@ CleanOutcome = CleanSuccess | CleanFailure
 def clean_to_markdown(raw_page_html: str, url: str) -> CleanOutcome:
     started = time.monotonic()
     outcome = _clean(raw_page_html, url)
-    elapsed_ms = int((time.monotonic() - started) * 1000)
+    duration_ms = elapsed_ms(started)
     if isinstance(outcome, CleanSuccess):
         logger.info(
             "clean state=%s source_bytes=%d markdown_bytes=%d duration_ms=%d",
             outcome.extraction_state,
             outcome.source_html_bytes,
             outcome.markdown_bytes,
-            elapsed_ms,
+            duration_ms,
         )
     else:
         logger.info(
             "clean state=failed error=%s duration_ms=%d",
             outcome.error_code,
-            elapsed_ms,
+            duration_ms,
         )
     return outcome
 

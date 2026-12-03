@@ -233,7 +233,6 @@ def test_direct_article_end_to_end(
         "extracted": 1,
         "empty": 0,
         "failed": 0,
-        "not_attempted": 0,
         "transcribed": 0,
     }
     page = body["pages"][0]
