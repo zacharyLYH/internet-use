@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.cleaner import CleanFailure, CleanOutcome
 from app.fetcher import FetchOutcome, PageSnapshot, RenderState, WarningCode
+from app.httpfetch import HttpFailure, HttpOutcome, HttpSuccess
 from app.linkfilter import is_low_value_url
 from app.media import (
     MediaFailure,
@@ -16,6 +17,7 @@ from app.media import (
     TranscriptSource,
     TranscriptState,
     is_media_url,
+    is_transcribable_url,
 )
 from app.parser import SearchHit, parse_search_response
 from app.relevance import (
@@ -35,6 +37,10 @@ PauseKind = Literal["page", "retry"]
 
 RETRYABLE_FETCH = frozenset({"network_error", "navigation_timeout"})
 
+# Below this, a page is treated as a caption rather than the content, so a
+# media-capable host still gets a transcription attempt.
+THIN_TEXT_CHARS = 600
+
 
 @dataclass(frozen=True, slots=True)
 class OrchestratorConfig:
@@ -52,6 +58,8 @@ class OrchestratorConfig:
     stt_language: str = ""
     media_timeout_s: float = 120.0
     media_duration_max_s: int = 1200
+    http_timeout_s: float = 10.0
+    http_text_enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.search_timeout_s <= 0 or self.fetch_timeout_s <= 0:
@@ -70,6 +78,8 @@ class OrchestratorConfig:
             raise ValueError("stt_timeout_s and media_timeout_s must be > 0")
         if self.media_duration_max_s < 1:
             raise ValueError("media_duration_max_s must be >= 1")
+        if self.http_timeout_s <= 0:
+            raise ValueError("http_timeout_s must be > 0")
 
     @classmethod
     def from_env(cls) -> Self:
@@ -88,6 +98,8 @@ class OrchestratorConfig:
             stt_language=os.getenv("STT_LANGUAGE", "").strip(),
             media_timeout_s=float(os.getenv("MEDIA_TIMEOUT_S", "120")),
             media_duration_max_s=int(os.getenv("MAX_MEDIA_DURATION_S", "1200")),
+            http_timeout_s=float(os.getenv("HTTP_TIMEOUT_S", "10")),
+            http_text_enabled=os.getenv("HTTP_TEXT_ENABLED", "1") != "0",
         )
 
 
@@ -165,6 +177,7 @@ class PipelineState:
     next_hit: int = 0
     searched_pages: int = 0
     media_enabled: bool = False
+    http_text_enabled: bool = False
 
     @property
     def query_text(self) -> str:
@@ -194,6 +207,13 @@ class CleanPage:
 class TranscribeMedia:
     url: str
     ordinal: int
+    text_page: ExtractedPage | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HttpText:
+    url: str
+    ordinal: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,7 +238,9 @@ class Fail:
     error: PipelineError
 
 
-ExecutableAction = SearchPage | FetchPage | CleanPage | FilterHits | TranscribeMedia
+ExecutableAction = (
+    SearchPage | FetchPage | CleanPage | FilterHits | TranscribeMedia | HttpText
+)
 Action = ExecutableAction | Pause | Finish | Fail
 
 
@@ -246,15 +268,20 @@ def start_pipeline(
     mode: Mode = "query" if query else "url"
     details: dict[str, object] = {"mode": mode}
     if mode == "query":
+        details["query"] = query[:500]
         details["max_results"] = request.max_results
         details["max_pages"] = request.max_pages
+    else:
+        details["url"] = url[:2000]
     events = (request_event("started", **details),)
     media_enabled = bool(config and config.stt_enabled)
+    http_text_enabled = bool(config and config.http_text_enabled)
     state = PipelineState(
         request_id=request_id,
         request=request,
         mode=mode,
         media_enabled=media_enabled,
+        http_text_enabled=http_text_enabled,
     )
 
     if mode == "query":
@@ -482,6 +509,16 @@ def media_finished(
             error_code=outcome.error_code,
             error_message=outcome.error_message,
         )
+        if action.text_page is not None:
+            # The page already had prose; keep it rather than fail the page.
+            next_state = _page_finished(state, action.text_page)
+            return Transition(next_state, _next_fetch(next_state), (event,))
+        if is_transcribable_url(action.url) and not is_media_url(action.url):
+            # A text-first host: the browser may still render something.
+            fallback = FetchPage(
+                url=action.url, ordinal=action.ordinal, attempt=1
+            )
+            return Transition(state, fallback, (event,))
         page = ExtractedPage(
             requested_url=outcome.requested_url,
             extraction_state="failed",
@@ -533,6 +570,53 @@ def media_finished(
             ),
         )
 
+    next_state = _page_finished(state, page)
+    return Transition(next_state, _next_fetch(next_state), (event,))
+
+
+def http_finished(
+    state: PipelineState, action: HttpText, outcome: HttpOutcome
+) -> Transition:
+    """Record the plain-HTTP page, or move on to media / the browser."""
+    if isinstance(outcome, HttpFailure):
+        event = stage_event(
+            "http",
+            "failed",
+            ordinal=action.ordinal,
+            url=action.url,
+            error_code=outcome.error_code,
+            error_message=outcome.message,
+        )
+        return Transition(
+            state, _after_http_text(state, action.url, action.ordinal), (event,)
+        )
+
+    page = ExtractedPage(
+        requested_url=outcome.requested_url,
+        final_url=outcome.final_url,
+        title=outcome.title or None,
+        extraction_state="extracted" if outcome.markdown else "empty",
+        markdown=outcome.markdown,
+    )
+    event = stage_event(
+        "http",
+        "completed",
+        ordinal=action.ordinal,
+        url=outcome.final_url,
+        source=outcome.source,
+        markdown_bytes=len(outcome.markdown.encode("utf-8")),
+    )
+    if (
+        len(outcome.markdown) < THIN_TEXT_CHARS
+        and state.media_enabled
+        and is_transcribable_url(action.url)
+    ):
+        # A short post on a media-capable host (for example a video tweet):
+        # try the transcript, keeping this text as the fallback.
+        keep = page if outcome.markdown else None
+        return Transition(
+            state, TranscribeMedia(action.url, action.ordinal, text_page=keep), (event,)
+        )
     next_state = _page_finished(state, page)
     return Transition(next_state, _next_fetch(next_state), (event,))
 
@@ -647,6 +731,13 @@ def action_started_event(
             ordinal=action.ordinal,
             url=action.url,
         )
+    if isinstance(action, HttpText):
+        return stage_event(
+            "http",
+            "started",
+            ordinal=action.ordinal,
+            url=action.url,
+        )
     return stage_event(
         "relevance", "started", candidate_count=len(state.hits)
     )
@@ -668,7 +759,7 @@ def build_response(state: PipelineState) -> ExtractResponse:
 
 def _next_fetch(
     state: PipelineState,
-) -> FetchPage | TranscribeMedia | Finish:
+) -> FetchPage | TranscribeMedia | HttpText | Finish:
     """Next page to fetch, capped at max_results."""
     if state.mode == "url":
         return Finish()
@@ -680,9 +771,22 @@ def _next_fetch(
 
 def _next_action(
     state: PipelineState, url: str, ordinal: int
-) -> FetchPage | TranscribeMedia:
-    """Transcribe allowlisted media when STT is on, otherwise scrape."""
-    if state.media_enabled and is_media_url(url):
+) -> HttpText | TranscribeMedia | FetchPage:
+    """Media-only hosts go straight to yt-dlp; everything else gets curl first."""
+    if is_media_url(url):
+        if state.media_enabled:
+            return TranscribeMedia(url, ordinal)
+        return FetchPage(url=url, ordinal=ordinal, attempt=1)
+    if state.http_text_enabled:
+        return HttpText(url, ordinal)
+    return FetchPage(url=url, ordinal=ordinal, attempt=1)
+
+
+def _after_http_text(
+    state: PipelineState, url: str, ordinal: int
+) -> TranscribeMedia | FetchPage:
+    """Where to go when the cheap HTTP read came up short."""
+    if state.media_enabled and is_transcribable_url(url):
         return TranscribeMedia(url, ordinal)
     return FetchPage(url=url, ordinal=ordinal, attempt=1)
 

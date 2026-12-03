@@ -40,6 +40,7 @@ def _config(**overrides: object) -> OrchestratorConfig:
         "retry_backoff_s": 0.0,
         "page_delay_min_s": 0.0,
         "page_delay_max_s": 0.0,
+        "http_text_enabled": False,
     }
     values.update(overrides)
     return OrchestratorConfig(**values)  # type: ignore[arg-type]

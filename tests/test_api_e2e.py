@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 
 import app.fetcher as fetcher_module
-from app.fetcher import Browser
+from app.fetcher import Browser, PageSnapshot
+from app.httpfetch import HttpFailure, HttpSuccess
 from app.main import AppSettings, create_app
 from app.orchestrator import QueueExpiredError, RequestQueue
 from app.pipeline import (
@@ -22,6 +23,7 @@ from app.pipeline import (
 )
 from app.tracer import close_tracer
 from tests.test_utils import (
+    ARTICLE_HTML,
     headless_browser,
     read_trace_events,
     remove_sqlite_database,
@@ -464,3 +466,76 @@ def test_queue_timeout_returns_504(
 
     assert response.status_code == 504
     assert response.json()["error"]["code"] == "queue_timeout"
+
+
+X_URL = "https://x.com/someone/status/123"
+
+
+def test_http_text_url_is_read_without_the_browser(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_http(url: str, **kwargs: object) -> HttpSuccess:
+        body = "The whole thread, read over plain HTTP. " * 20
+        return HttpSuccess(
+            requested_url=url,
+            final_url="https://x.com/Someone/status/123",
+            title="Someone on X",
+            markdown=f"# Someone on X\n\n{body}",
+            source="http",
+        )
+
+    def fail_fetch(*args: object, **kwargs: object) -> object:
+        pytest.fail("the browser should not run when plain HTTP has the text")
+
+    monkeypatch.setattr("app.orchestrator.extract_http_text", fake_http)
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fail_fetch)
+
+    response = _post(client, {"url": X_URL})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["outcome"] == "completed"
+    page = body["pages"][0]
+    assert page["extraction_state"] == "extracted"
+    assert "The whole thread" in page["markdown"]
+    events = read_trace_events(_db_path(client), body["request_id"])
+    event_types = [event for event, _ in events]
+    assert "http.completed" in event_types
+    assert "fetch.started" not in event_types
+    started = dict(events)["request.started"]
+    assert started["url"] == X_URL
+
+
+def test_http_failure_falls_back_to_the_browser(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def blocked(url: str, **kwargs: object) -> HttpFailure:
+        return HttpFailure(url, "http_blocked", "refused")
+
+    def fake_fetch(
+        url: str, *, total_timeout_s: float | None = None
+    ) -> PageSnapshot:
+        return PageSnapshot(
+            requested_url=url,
+            final_url=url,
+            title="Article",
+            status_code=200,
+            content_type="text/html",
+            raw_page_html=ARTICLE_HTML,
+            render_state="complete",
+        )
+
+    monkeypatch.setattr("app.orchestrator.extract_http_text", blocked)
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = _post(client, {"url": X_URL})
+
+    assert response.status_code == 200
+    body = response.json()
+    page = body["pages"][0]
+    assert page["extraction_state"] == "extracted"
+    assert "Article title" in page["markdown"]
+    events = read_trace_events(_db_path(client), body["request_id"])
+    event_types = [event for event, _ in events]
+    assert "http.failed" in event_types
+    assert "fetch.completed" in event_types

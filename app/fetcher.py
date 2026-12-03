@@ -83,15 +83,21 @@ MAX_HTML_CHARS = int(os.getenv("MAX_HTML_CHARS", "5000000"))
 NAV_TIMEOUT_MS = int(os.getenv("NAV_TIMEOUT_MS", "30000"))
 SETTLE_TIMEOUT_S = float(os.getenv("SETTLE_TIMEOUT_S", "8"))
 TOTAL_TIMEOUT_S = float(os.getenv("TOTAL_TIMEOUT_S", "30"))
+CHALLENGE_WAIT_S = float(os.getenv("CHALLENGE_WAIT_S", "5"))
 
 _HTML_TYPES = {"text/html", "application/xhtml+xml"}
 _CHALLENGE_MARKERS = (
-    "captcha",
     "access denied",
     "are you a robot",
-    "just a moment",
-    "verify you are human",
     "attention required",
+    "captcha",
+    "checking your browser",
+    "enable javascript and cookies",
+    "just a moment",
+    "prove your humanity",
+    "unusual traffic",
+    "verify you are human",
+    "verify your identity",
 )
 _SCRIPT_STYLE = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL
@@ -110,6 +116,7 @@ class Browser:
         nav_timeout_ms: int = NAV_TIMEOUT_MS,
         settle_timeout_s: float = SETTLE_TIMEOUT_S,
         total_timeout_s: float = TOTAL_TIMEOUT_S,
+        challenge_wait_s: float = CHALLENGE_WAIT_S,
     ) -> None:
         self._profile_dir = profile_dir
         self._headless = headless
@@ -118,6 +125,7 @@ class Browser:
         self._nav_timeout_ms = nav_timeout_ms
         self._settle_timeout_s = settle_timeout_s
         self._total_timeout_s = total_timeout_s
+        self._challenge_wait_s = challenge_wait_s
         self._lock = threading.Lock()
         self._context: BrowserContext | None = None
         self._host_cache: dict[str, bool] = {}
@@ -261,6 +269,8 @@ class Browser:
                 return _failure(requested, "response_too_large")
             if timed_out or settle == "timeout":
                 warnings.add("render_timeout")
+            if _looks_like_challenge(page.title(), page.content()):
+                self._wait_for_challenge(page, started, total_timeout_s)
             html = page.content()
             title = page.title()
             text_length = _text_length(page)
@@ -324,6 +334,24 @@ class Browser:
             except Error:
                 pass
 
+    def _wait_for_challenge(
+        self, page: Page, started: float, total_timeout_s: float
+    ) -> None:
+        """Give interstitials a chance to clear before extracting."""
+        if self._challenge_wait_s <= 0:
+            return
+        deadline = min(
+            started + total_timeout_s,
+            time.monotonic() + self._challenge_wait_s,
+        )
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            try:
+                if not _looks_like_challenge(page.title(), page.content()):
+                    return
+            except Error:
+                return
+
     def _settle(
         self, page: Page, started: float, total_timeout_s: float
     ) -> SettleResult:
@@ -369,6 +397,18 @@ def _url_allowed(url: str, allow_private: bool, cache: dict[str, bool]) -> bool:
     if parsed is None or parsed.hostname is None:
         return False
     return _host_allowed(parsed.hostname, allow_private, cache)
+
+
+def is_public_http_url(url: str) -> bool:
+    """True when the URL is absolute http(s) and resolves only to public IPs.
+
+    Used by the plain HTTP transport, which does not go through the browser's
+    request interception and therefore needs its own guard.
+    """
+    parsed = parse_http_url(url)
+    if parsed is None or parsed.hostname is None:
+        return False
+    return _host_allowed(parsed.hostname, False, {})
 
 
 def _host_allowed(host: str, allow_private: bool, cache: dict[str, bool]) -> bool:

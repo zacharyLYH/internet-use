@@ -4,6 +4,10 @@ The stage is deliberately narrow: only mainstream video/audio platforms are
 eligible, so yt-dlp cannot be used as a generic downloader or SSRF tool. The
 order of preference is existing subtitles, then the user's STT endpoint, then
 the description alone. Failures after metadata never fail the request.
+
+Community curation sites (X/Twitter, Reddit, Hacker News) mix prose and media,
+so they are not media-only: the pipeline reads their text first and only falls
+back to transcription when the page yields nothing.
 """
 
 import html
@@ -34,17 +38,19 @@ MEDIA_DOMAINS = frozenset(
         "instagram.com",
         "facebook.com",
         "fb.watch",
-        "x.com",
-        "twitter.com",
         "vimeo.com",
         "dailymotion.com",
         "dai.ly",
         "twitch.tv",
         "soundcloud.com",
-        "reddit.com",
-        "redd.it",
         "streamable.com",
     }
+)
+
+# Community hosts that also publish audio/video, so yt-dlp stays an option for
+# them (after the text attempt). This is the "don't waste yt-dlp" allowlist.
+MEDIA_CAPABLE_TEXT_DOMAINS = frozenset(
+    {"x.com", "twitter.com", "reddit.com", "redd.it"}
 )
 
 PREFERRED_SUBTITLE_LANGUAGES = ("en", "en-US", "en-GB")
@@ -103,11 +109,22 @@ MediaOutcome = MediaSuccess | MediaFailure
 
 
 def is_media_url(url: str) -> bool:
-    """True when the URL belongs to an allowlisted media platform."""
+    """True when the URL belongs to an allowlisted media-only platform."""
     parsed = parse_http_url(url)
     if parsed is None or parsed.hostname is None:
         return False
     return host_matches(parsed.hostname, MEDIA_DOMAINS)
+
+
+def is_transcribable_url(url: str) -> bool:
+    """True when transcription is a sensible transport for this URL."""
+    parsed = parse_http_url(url)
+    if parsed is None or parsed.hostname is None:
+        return False
+    host = parsed.hostname
+    return host_matches(host, MEDIA_DOMAINS) or host_matches(
+        host, MEDIA_CAPABLE_TEXT_DOMAINS
+    )
 
 
 def transcribe_media(

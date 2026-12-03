@@ -18,6 +18,7 @@ from app.media import (
     _parse_vtt,
     _subtitle_track,
     is_media_url,
+    is_transcribable_url,
     transcribe_media,
 )
 from app.orchestrator import Orchestrator
@@ -89,8 +90,6 @@ def config(**overrides: Any) -> OrchestratorConfig:
         "https://youtu.be/abc",
         "https://www.tiktok.com/@user/video/1",
         "https://www.instagram.com/reel/abc/",
-        "https://x.com/user/status/1",
-        "https://twitter.com/user/status/1",
         "https://vimeo.com/123",
         "https://www.twitch.tv/videos/1",
         "https://soundcloud.com/user/track",
@@ -98,6 +97,36 @@ def config(**overrides: Any) -> OrchestratorConfig:
 )
 def test_allowlisted_media_urls(url: str) -> None:
     assert is_media_url(url)
+    assert is_transcribable_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x.com/user/status/1",
+        "https://twitter.com/user/status/1",
+        "https://www.reddit.com/r/kafka/comments/abc/post/",
+        "https://redd.it/abc",
+    ],
+)
+def test_community_hosts_stay_transcribable_but_not_media_only(url: str) -> None:
+    assert not is_media_url(url)
+    assert is_transcribable_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://news.ycombinator.com/item?id=8863",
+        "https://lobste.rs/s/abc/title",
+        "https://stackoverflow.com/questions/1/title",
+        "https://github.com/org/repo/discussions/1",
+        "https://medium.com/@writer/post",
+    ],
+)
+def test_text_sites_are_not_sent_to_yt_dlp(url: str) -> None:
+    assert not is_media_url(url)
+    assert not is_transcribable_url(url)
 
 
 @pytest.mark.parametrize(

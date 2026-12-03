@@ -11,6 +11,7 @@ from uuid import UUID
 
 from app.cleaner import clean_to_markdown
 from app.fetcher import fetch_target_page
+from app.httpfetch import extract_http_text
 from app.media import transcribe_media
 from app.pipeline import (
     ExecutableAction,
@@ -20,6 +21,7 @@ from app.pipeline import (
     FetchPage,
     FilterHits,
     Finish,
+    HttpText,
     OrchestratorConfig,
     Pause,
     PipelineState,
@@ -30,6 +32,7 @@ from app.pipeline import (
     build_response,
     clean_finished,
     fetch_finished,
+    http_finished,
     media_finished,
     relevance_finished,
     search_failed,
@@ -144,6 +147,12 @@ class Orchestrator:
                 timeout_s=self._config.llm_filter_timeout_s,
             )
             return relevance_finished(state, selection)
+
+        if isinstance(action, HttpText):
+            http_outcome = extract_http_text(
+                action.url, timeout_s=self._config.http_timeout_s
+            )
+            return http_finished(state, action, http_outcome)
 
         if isinstance(action, TranscribeMedia):
             media_outcome = transcribe_media(

@@ -43,12 +43,15 @@ curl -sS http://127.0.0.1:8000/v1/audio/transcriptions \
 
 ## Pipeline
 
-- Query: SearXNG -> normalize/dedupe -> drop low-value URLs -> optional LLM relevance filter -> render and extract each page.
-- Direct URL: render -> extract. Pages are visited sequentially with a small randomized delay.
-- Media: when STT is configured, allowlisted hosts skip the browser. yt-dlp reads metadata, skips live streams and media longer than `MAX_MEDIA_DURATION_S` (20 min), prefers existing subtitles, otherwise downloads audio and ffmpeg converts it to 16 kHz mono 64 kbps mp3 before `POST {STT_BASE_URL}/audio/transcriptions`. The transcript is the page Markdown under `## Transcript`; the `media` block reports platform, duration, source, state, and character count. Any failure after metadata returns the description only.
-- Allowlist (`app/media.py`): YouTube, TikTok, Instagram, Facebook, X/Twitter, Vimeo, Dailymotion, Twitch, SoundCloud, Reddit, Streamable. The input host is checked, so yt-dlp cannot be used as a generic downloader.
+- Query: SearXNG -> normalize/dedupe -> drop low-value URLs -> optional LLM relevance filter -> read each page.
+- Direct URL: read -> extract. Pages are visited sequentially with a small randomized delay.
+- Plain HTTP first: every URL that is not a media-only host is read with a curl-equivalent GET through the same cleaner (about a second, no browser). X/Twitter threads, articles, and most server-rendered pages come back this way.
+- Community JSON: Reddit threads and Hacker News items fall back to their public JSON when the HTML is walled (Reddit `.json`, Hacker News Firebase). No credentials, no third-party mirrors.
+- Media: media-only hosts (YouTube, TikTok, Instagram, Facebook, Vimeo, Dailymotion, Twitch, SoundCloud, Streamable) go straight to yt-dlp when STT is configured. Text-capable hosts (X/Twitter, Reddit) are transcribed only when the plain HTTP text is thin (under 600 characters) or missing, and that text is kept if transcription fails. yt-dlp skips live streams and media longer than `MAX_MEDIA_DURATION_S` (20 min), prefers existing subtitles, otherwise downloads audio and ffmpeg converts it to 16 kHz mono 64 kbps mp3 before `POST {STT_BASE_URL}/audio/transcriptions`. The transcript is the page Markdown under `## Transcript`.
+- Browser: the fallback for anything the cheap transports cannot read (JavaScript pages, bot challenges, blocked HTML). Challenges are recognised and given `CHALLENGE_WAIT_S` to clear.
+- Allowlist (`app/media.py`): media-only hosts versus media-capable text hosts. The input host is checked, so yt-dlp cannot be used as a generic downloader.
 
-Trace events go to `data/traces.sqlite3`; fetched HTML and audio are not stored.
+Trace events go to `data/traces.sqlite3`; fetched HTML and audio are not stored. `request.started` records the URL or query, and the `http.*`, `media.*`, `fetch.*`, and `extraction.*` events show which transport produced each page.
 
 ## Configuration
 
@@ -67,6 +70,18 @@ Trace events go to `data/traces.sqlite3`; fetched HTML and audio are not stored.
 | `STT_TIMEOUT_S` / `MEDIA_TIMEOUT_S` | `300` / `120` |
 | `MAX_MEDIA_DURATION_S` | `1200` |
 | `MAX_TRANSCRIPT_CHARS` | `40000` |
+| `HTTP_TIMEOUT_S` | `10` |
+| `HTTP_TEXT_ENABLED` | `1` (set `0` to skip plain HTTP) |
+| `CHALLENGE_WAIT_S` | `5` |
+
+## Tests
+
+```bash
+make test
+RUN_LIVE_TESTS=1 .venv/bin/pytest -q tests/test_httpfetch_integration.py
+```
+
+The live tests hit X, Reddit, and Hacker News for real; they are skipped unless `RUN_LIVE_TESTS=1`.
 
 ## Commands
 

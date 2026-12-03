@@ -152,6 +152,7 @@ def headless_browser(
         nav_timeout_ms=nav_timeout_ms,
         settle_timeout_s=settle_timeout_s,
         total_timeout_s=total_timeout_s,
+        challenge_wait_s=0.0,
     )
 
 
