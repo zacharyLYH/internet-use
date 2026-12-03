@@ -1,11 +1,12 @@
 import logging
 import os
 import tempfile
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, File, Form, Request, Response, UploadFile
@@ -36,6 +37,10 @@ from app.tracer import TraceError, close_tracer, init_tracer, write_event
 from app.urls import is_valid_http_url
 
 logger = logging.getLogger(__name__)
+
+# Used when a chat caller does not name a model. There is no upstream chat
+# model here; the extraction pipeline is the "model".
+DEFAULT_CHAT_MODEL = "internet-use"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +109,39 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     max_results: int | None = Field(default=None, ge=1, le=20)
     max_pages: int | None = Field(default=None, ge=1, le=10)
+
+
+class ChatCompletionMessage(BaseModel):
+    role: Literal["assistant"] = "assistant"
+    content: str
+
+
+class ChatCompletionChoice(BaseModel):
+    index: int = 0
+    message: ChatCompletionMessage
+    finish_reason: Literal["stop"] = "stop"
+
+
+class ChatCompletionUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+class ChatCompletionResponse(BaseModel):
+    """The OpenAI chat-completion envelope.
+
+    This endpoint returns the rendered Markdown only. Per-page diagnostics
+    (status, errors, media) are written to the trace database, not repeated
+    in the response.
+    """
+
+    id: str
+    object: Literal["chat.completion"] = "chat.completion"
+    created: int
+    model: str
+    choices: list[ChatCompletionChoice]
+    usage: ChatCompletionUsage = Field(default_factory=ChatCompletionUsage)
 
 
 class TranscriptionResponse(BaseModel):
@@ -243,15 +281,12 @@ def create_app(
     def health() -> Health:
         return Health(status="ok")
 
-    @app.post("/v1/chat/completions", response_model=ExtractResponse)
+    @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
     def chat_completions(
         payload: ChatCompletionRequest, request: Request
-    ) -> ExtractResponse:
-        return _submit(request, _extract_request_from_chat(payload))
-
-    @app.post("/v1/extract", response_model=ExtractResponse)
-    def extract(payload: ExtractRequest, request: Request) -> ExtractResponse:
-        return _submit(request, payload)
+    ) -> ChatCompletionResponse:
+        result = _submit(request, _extract_request_from_chat(payload))
+        return _chat_completion(result, model=payload.model)
 
     @app.post(
         "/v1/audio/transcriptions", response_model=TranscriptionResponse
@@ -343,6 +378,27 @@ def _submit(request: Request, payload: ExtractRequest) -> ExtractResponse:
         raise ApiError(500, "internal_error", "The request failed.") from exc
 
 
+def _chat_completion(
+    result: ExtractResponse, *, model: str | None
+) -> ChatCompletionResponse:
+    """Wrap an extraction in the OpenAI envelope."""
+    return ChatCompletionResponse(
+        id=f"chatcmpl-{result.request_id.replace('-', '')}",
+        created=int(time.time()),
+        model=model or DEFAULT_CHAT_MODEL,
+        choices=[
+            ChatCompletionChoice(
+                message=ChatCompletionMessage(content=_rendered_markdown(result))
+            )
+        ],
+    )
+
+
+def _rendered_markdown(result: ExtractResponse) -> str:
+    """The page Markdown as one document, in fetch order, untruncated."""
+    return "\n\n".join(page.markdown for page in result.pages if page.markdown)
+
+
 def _extract_request_from_chat(payload: ChatCompletionRequest) -> ExtractRequest:
     """Treat a chat message as a URL when it looks like one, else a query.
 
@@ -415,6 +471,26 @@ def _trace_unavailable(request_id: UUID) -> JSONResponse:
     return _error_response(503, request_id, "trace_unavailable", message)
 
 
+_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "invalid_request_error",
+    422: "invalid_request_error",
+    429: "rate_limit_error",
+}
+
+
+def _error_type(status_code: int) -> str:
+    """OpenAI ``error.type`` for a status code."""
+    if status_code in _ERROR_TYPES:
+        return _ERROR_TYPES[status_code]
+    if status_code >= 500:
+        return "server_error"
+    return "invalid_request_error"
+
+
 def _error_response(
     status_code: int, request_id: UUID, code: str, message: str
 ) -> JSONResponse:
@@ -422,7 +498,11 @@ def _error_response(
         status_code=status_code,
         content={
             "request_id": str(request_id),
-            "error": {"code": code, "message": message},
+            "error": {
+                "message": message,
+                "type": _error_type(status_code),
+                "code": code,
+            },
         },
         headers={"X-Request-ID": str(request_id)},
     )

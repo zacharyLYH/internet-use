@@ -104,6 +104,31 @@ def _post(
     )
 
 
+def _request_id(response: httpx.Response) -> str:
+    return response.headers["x-request-id"]
+
+
+def _content(response: httpx.Response) -> str:
+    body = cast(dict[str, Any], response.json())
+    return cast(str, body["choices"][0]["message"]["content"])
+
+
+def _events(
+    client: TestClient, response: httpx.Response
+) -> list[tuple[str, dict[str, Any]]]:
+    return read_trace_events(_db_path(client), _request_id(response))
+
+
+def _completed(
+    events: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """The final request event, which is ``completed`` or ``completed_with_errors``."""
+    for event, details in reversed(events):
+        if event in ("request.completed", "request.completed_with_errors"):
+            return cast(dict[str, Any], details)
+    raise AssertionError("no request.completed event")
+
+
 def _db_path(client: TestClient) -> Path:
     settings = cast(AppSettings, cast(Any, client.app).state.settings)
     return settings.trace_db_path
@@ -139,6 +164,7 @@ def test_missing_api_key_is_rejected_and_traced(client: TestClient) -> None:
     assert response.status_code == 401
     body = response.json()
     assert body["error"]["code"] == "unauthorized"
+    assert body["error"]["type"] == "authentication_error"
     assert body["request_id"] == response.headers["x-request-id"]
     events = read_trace_events(_db_path(client), body["request_id"])
     assert [event for event, _ in events] == ["api.ingress", "api.auth_rejected"]
@@ -184,6 +210,7 @@ def test_invalid_request_is_rejected(
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_request"
+    assert response.json()["error"]["type"] == "invalid_request_error"
 
 
 def test_validation_failure_is_traced(client: TestClient) -> None:
@@ -215,6 +242,7 @@ def test_body_too_large_is_rejected(client: TestClient) -> None:
     assert response.status_code == 413
     body = response.json()
     assert body["error"]["code"] == "request_too_large"
+    assert body["error"]["type"] == "invalid_request_error"
     events = read_trace_events(_db_path(client), body["request_id"])
     assert [event for event, _ in events] == ["api.ingress", "request.rejected"]
 
@@ -225,23 +253,9 @@ def test_direct_article_end_to_end(
     response = _post(client, {"url": f"{site}/article"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed"
-    assert body["counts"] == {
-        "selected": 1,
-        "fetched": 1,
-        "extracted": 1,
-        "empty": 0,
-        "failed": 0,
-        "transcribed": 0,
-    }
-    page = body["pages"][0]
-    assert page["status_code"] == 200
-    assert page["content_type"] == "text/html"
-    assert page["extraction_state"] == "extracted"
-    assert "Article title" in page["markdown"]
+    assert "Article title" in _content(response)
 
-    events = read_trace_events(_db_path(client), body["request_id"])
+    events = _events(client, response)
     event_types = [event for event, _ in events]
     assert event_types[:2] == ["api.ingress", "api.auth_succeeded"]
     assert event_types[2] == "request.started"
@@ -249,9 +263,16 @@ def test_direct_article_end_to_end(
     assert "search." not in " ".join(event_types)
     assert "fetch.completed" in event_types
     assert "extraction.completed" in event_types
-    completed = dict(events)["request.completed"]
+    completed = _completed(events)
     assert completed["outcome"] == "completed"
-    assert completed["counts"]["extracted"] == 1
+    assert completed["counts"] == {
+        "selected": 1,
+        "fetched": 1,
+        "extracted": 1,
+        "empty": 0,
+        "failed": 0,
+        "transcribed": 0,
+    }
 
 
 def test_openai_sdk_chat_completions_reads_url(
@@ -259,17 +280,21 @@ def test_openai_sdk_chat_completions_reads_url(
 ) -> None:
     async def create() -> Any:
         async with _openai_client(client) as sdk:
-            return await sdk.chat.completions.with_raw_response.create(
+            return await sdk.chat.completions.create(
                 model="openai/gpt-5.2:online",
                 messages=[{"role": "user", "content": f"{site}/article"}],
             )
 
-    raw = asyncio.run(create())
+    completion = asyncio.run(create())
 
-    assert raw.http_response.status_code == 200
-    body = raw.parse(to=dict)
-    assert body["outcome"] == "completed"
-    assert "Article title" in body["pages"][0]["markdown"]
+    assert completion.object == "chat.completion"
+    assert completion.model == "openai/gpt-5.2:online"
+    assert completion.choices[0].finish_reason == "stop"
+    content = completion.choices[0].message.content
+    assert content is not None
+    assert "Article title" in content
+    assert completion.usage is not None
+    assert completion.usage.total_tokens == 0
 
 
 def test_openai_sdk_chat_completions_reads_query(
@@ -306,7 +331,17 @@ def test_openai_sdk_chat_completions_reads_query(
     raw = asyncio.run(create())
 
     assert raw.http_response.status_code == 200
-    assert raw.parse(to=dict)["outcome"] == "completed"
+    body = raw.parse(to=dict)
+    assert set(body) == {
+        "id",
+        "object",
+        "created",
+        "model",
+        "choices",
+        "usage",
+    }
+    assert body["object"] == "chat.completion"
+    assert body["choices"][0]["message"]["content"] == ""
     assert captured["payload"].query == (
         "What are today's top tech news stories?"
     )
@@ -317,26 +352,23 @@ def test_redirect_reports_final_url(client: TestClient, site: str) -> None:
     response = _post(client, {"url": f"{site}/redirect"})
 
     assert response.status_code == 200
-    page = response.json()["pages"][0]
-    assert page["requested_url"] == f"{site}/redirect"
-    assert page["final_url"] == f"{site}/article"
-    assert page["extraction_state"] == "extracted"
+    events = dict(_events(client, response))
+    fetch = events["fetch.completed"]
+    assert fetch["requested_url"] == f"{site}/redirect"
+    assert fetch["final_url"] == f"{site}/article"
+    assert events["extraction.completed"]["extraction_state"] == "extracted"
 
 
 def test_empty_page_reports_empty(client: TestClient, site: str) -> None:
     response = _post(client, {"url": f"{site}/empty"})
 
     assert response.status_code == 200
-    body = response.json()
-    page = body["pages"][0]
-    assert body["outcome"] == "completed"
-    assert page["extraction_state"] == "empty"
-    assert page["markdown"] == ""
-    assert body["counts"]["empty"] == 1
-    completed = dict(read_trace_events(_db_path(client), body["request_id"]))[
-        "extraction.completed"
-    ]
-    assert completed["extraction_state"] == "empty"
+    assert _content(response) == ""
+    events = _events(client, response)
+    completed = _completed(events)
+    assert completed["outcome"] == "completed"
+    assert dict(events)["extraction.completed"]["extraction_state"] == "empty"
+    assert completed["counts"]["empty"] == 1
 
 
 def test_http_error_page_is_still_extracted(
@@ -345,22 +377,22 @@ def test_http_error_page_is_still_extracted(
     response = _post(client, {"url": f"{site}/missing"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed"
-    assert body["pages"][0]["status_code"] == 404
-    assert body["counts"]["failed"] == 0
+    events = _events(client, response)
+    completed = _completed(events)
+    assert completed["outcome"] == "completed"
+    assert dict(events)["fetch.completed"]["status_code"] == 404
+    assert completed["counts"]["failed"] == 0
 
 
 def test_non_html_fails_the_page(client: TestClient, site: str) -> None:
     response = _post(client, {"url": f"{site}/pdf"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed_with_errors"
-    assert body["counts"]["failed"] == 1
-    assert body["pages"][0]["extraction_state"] == "failed"
-    assert body["pages"][0]["error"]["code"] == "unsupported_content_type"
-    events = read_trace_events(_db_path(client), body["request_id"])
+    assert _content(response) == ""
+    events = _events(client, response)
+    completed = _completed(events)
+    assert completed["outcome"] == "completed_with_errors"
+    assert completed["counts"]["failed"] == 1
     fetch_failures = [
         details for event, details in events if event == "fetch.failed"
     ]
@@ -371,44 +403,64 @@ def test_blocked_destination_fails_the_page(client: TestClient) -> None:
     response = _post(client, {"url": "http://169.254.169.254/"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed_with_errors"
-    assert body["pages"][0]["error"]["code"] == "blocked_destination"
+    events = _events(client, response)
+    assert _completed(events)["outcome"] == "completed_with_errors"
+    codes = [
+        details.get("error_code")
+        for event, details in events
+        if event in ("http.failed", "fetch.failed")
+    ]
+    assert "blocked_destination" in codes
 
 
 def test_network_error_fails_the_page(client: TestClient) -> None:
     response = _post(client, {"url": "http://127.0.0.1:1/"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed_with_errors"
-    assert body["pages"][0]["error"]["code"] == "network_error"
+    events = _events(client, response)
+    assert _completed(events)["outcome"] == "completed_with_errors"
+    codes = [
+        details.get("error_code")
+        for event, details in events
+        if event in ("http.failed", "fetch.failed")
+    ]
+    assert "network_error" in codes
 
 
 def test_redirect_loop_fails_the_page(client: TestClient, site: str) -> None:
     response = _post(client, {"url": f"{site}/redirect-loop"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed_with_errors"
-    assert body["pages"][0]["error"]["code"] == "redirect_error"
+    events = _events(client, response)
+    assert _completed(events)["outcome"] == "completed_with_errors"
+    codes = [
+        details.get("error_code")
+        for event, details in events
+        if event in ("http.failed", "fetch.failed")
+    ]
+    assert "redirect_error" in codes
 
 
 def test_challenge_warning_is_preserved(client: TestClient, site: str) -> None:
     response = _post(client, {"url": f"{site}/challenge"})
 
     assert response.status_code == 200
-    page = response.json()["pages"][0]
-    assert "possible_challenge" in page["warnings"]
+    events = dict(_events(client, response))
+    assert "possible_challenge" in events["fetch.completed"]["warnings"]
 
 
 def test_oversized_page_fails_the_page(client: TestClient, site: str) -> None:
     response = _post(client, {"url": f"{site}/large"})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed_with_errors"
-    assert body["pages"][0]["error"]["code"] == "response_too_large"
+    events = _events(client, response)
+    assert _completed(events)["outcome"] == "completed_with_errors"
+    codes = [
+        details.get("error_code")
+        for event, details in events
+        if event in ("http.failed", "fetch.failed")
+    ]
+    assert "response_too_large" in codes
 
 
 def test_search_mode_end_to_end(client: TestClient) -> None:
@@ -418,12 +470,8 @@ def test_search_mode_end_to_end(client: TestClient) -> None:
     )
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] in ("completed", "completed_with_errors")
-    assert body["counts"]["selected"] == 1
-    assert len(body["pages"]) == 1
-    assert body["pages"][0]["requested_url"].startswith(("http://", "https://"))
-    events = read_trace_events(_db_path(client), body["request_id"])
+    assert isinstance(_content(response), str)
+    events = _events(client, response)
     event_types = [event for event, _ in events]
     assert "search.started" in event_types
     assert "search.completed" in event_types
@@ -431,6 +479,7 @@ def test_search_mode_end_to_end(client: TestClient) -> None:
     started = dict(events)["request.started"]
     assert started["mode"] == "query"
     assert started["max_results"] == 1
+    assert _completed(events)["counts"]["selected"] == 1
 
 
 def test_unknown_route_uses_error_envelope(client: TestClient) -> None:
@@ -439,6 +488,7 @@ def test_unknown_route_uses_error_envelope(client: TestClient) -> None:
     assert response.status_code == 404
     body = response.json()
     assert body["error"]["code"] == "not_found"
+    assert body["error"]["type"] == "not_found_error"
     assert body["request_id"] == response.headers["x-request-id"]
 
 
@@ -449,6 +499,7 @@ def test_trace_outage_returns_503(client: TestClient) -> None:
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "trace_unavailable"
+    assert response.json()["error"]["type"] == "server_error"
 
 
 def test_queue_timeout_returns_504(
@@ -465,6 +516,7 @@ def test_queue_timeout_returns_504(
 
     assert response.status_code == 504
     assert response.json()["error"]["code"] == "queue_timeout"
+    assert response.json()["error"]["type"] == "server_error"
 
 
 X_URL = "https://x.com/someone/status/123"
@@ -492,17 +544,13 @@ def test_http_text_url_is_read_without_the_browser(
     response = _post(client, {"url": X_URL})
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["outcome"] == "completed"
-    page = body["pages"][0]
-    assert page["extraction_state"] == "extracted"
-    assert "The whole thread" in page["markdown"]
-    events = read_trace_events(_db_path(client), body["request_id"])
+    assert "The whole thread" in _content(response)
+    events = _events(client, response)
     event_types = [event for event, _ in events]
     assert "http.completed" in event_types
     assert "fetch.started" not in event_types
-    started = dict(events)["request.started"]
-    assert started["url"] == X_URL
+    assert dict(events)["request.started"]["url"] == X_URL
+    assert _completed(events)["counts"]["extracted"] == 1
 
 
 def test_http_failure_falls_back_to_the_browser(
@@ -530,11 +578,9 @@ def test_http_failure_falls_back_to_the_browser(
     response = _post(client, {"url": X_URL})
 
     assert response.status_code == 200
-    body = response.json()
-    page = body["pages"][0]
-    assert page["extraction_state"] == "extracted"
-    assert "Article title" in page["markdown"]
-    events = read_trace_events(_db_path(client), body["request_id"])
+    assert "Article title" in _content(response)
+    events = _events(client, response)
     event_types = [event for event, _ in events]
     assert "http.failed" in event_types
     assert "fetch.completed" in event_types
+    assert _completed(events)["counts"]["extracted"] == 1

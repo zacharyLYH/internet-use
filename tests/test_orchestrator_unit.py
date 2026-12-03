@@ -697,6 +697,51 @@ def test_llm_filter_failure_keeps_every_hit(
     }
 
 
+def test_llm_filter_without_strict_schema_keeps_every_hit(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits = [
+        _hit("https://example.com/a", "A"),
+        _hit("https://example.com/b", "B"),
+    ]
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": hits},
+    )
+    fetch_calls: list[str] = []
+
+    def fake_fetch(
+        url: str, *, total_timeout_s: float | None = None
+    ) -> FetchOutcome:
+        fetch_calls.append(url)
+        return _snapshot(url)
+
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+    monkeypatch.setattr(
+        "app.orchestrator.select_relevant_hits",
+        lambda query, candidates, *, timeout_s=0.0: RelevanceFailure(
+            "llm_structured_output_unsupported"
+        ),
+    )
+
+    request_id = uuid4()
+    response = Orchestrator(_config(llm_filter_enabled=True)).run(
+        request_id,
+        ExtractRequest(query="q", max_results=2, max_pages=1),
+    )
+
+    assert fetch_calls == [
+        "https://example.com/a",
+        "https://example.com/b",
+    ]
+    assert response.counts.selected == 2
+    events = read_trace_events(trace_db, request_id)
+    assert dict(events)["relevance.failed"] == {
+        "candidate_count": 2,
+        "error_code": "llm_structured_output_unsupported",
+    }
+
+
 def test_llm_filter_is_skipped_when_disabled(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

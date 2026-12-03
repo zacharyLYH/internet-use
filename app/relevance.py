@@ -20,9 +20,15 @@ DEFAULT_TIMEOUT_S = 10.0
 MAX_SNIPPET_CHARS = 400
 MAX_TOKENS = 1500
 MAX_CANDIDATES = 20
+# Some gateways reject strict JSON schema instead of ignoring it.
+STRUCTURED_OUTPUT_REJECTIONS = frozenset({400, 404, 422})
 
 RelevanceErrorCode = Literal[
-    "llm_not_configured", "llm_request_failed", "llm_invalid_response"
+    "llm_not_configured",
+    "llm_request_failed",
+    "llm_invalid_response",
+    "llm_structured_output_unsupported",
+    "llm_empty_selection",
 ]
 
 SYSTEM_PROMPT = (
@@ -98,9 +104,11 @@ def select_relevant_hits(
         content = _post_chat(text, candidates, timeout_s=timeout_s)
         keep = _match_urls(content, candidates)
     except httpx.HTTPStatusError as exc:
-        logger.warning(
-            "relevance request failed status=%s", exc.response.status_code
-        )
+        status = exc.response.status_code
+        if status in STRUCTURED_OUTPUT_REJECTIONS:
+            logger.warning("structured output rejected status=%s", status)
+            return RelevanceFailure("llm_structured_output_unsupported")
+        logger.warning("relevance request failed status=%s", status)
         return RelevanceFailure("llm_request_failed")
     except httpx.HTTPError as exc:
         logger.warning("relevance request error=%s", type(exc).__name__)
@@ -108,6 +116,15 @@ def select_relevant_hits(
     except ValueError as exc:
         logger.warning("relevance response invalid reason=%s", exc)
         return RelevanceFailure("llm_invalid_response")
+
+    if not keep:
+        # A model that ignores the strict schema answers with an empty list.
+        # Treat that like any other filter failure: keep every hit.
+        logger.warning(
+            "relevance selection was empty candidate_count=%d, failing open",
+            len(candidates),
+        )
+        return RelevanceFailure("llm_empty_selection")
 
     logger.info(
         "relevance candidate_count=%d kept=%d dropped=%d duration_ms=%d",
@@ -130,26 +147,12 @@ def _post_chat(
         ],
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": RELEVANCE_SCHEMA,
+        },
     }
-    structured: dict[str, Any] = {
-        "type": "json_schema",
-        "json_schema": RELEVANCE_SCHEMA,
-    }
-    try:
-        data = _json_body(_post(body | {"response_format": structured}, timeout_s))
-        response_format: dict[str, Any] = structured
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code not in (400, 404, 422):
-            raise
-        logger.warning(
-            "structured output unsupported status=%s, falling back to json_object",
-            exc.response.status_code,
-        )
-        response_format = {"type": "json_object"}
-        data = _json_body(
-            _post(body | {"response_format": response_format}, timeout_s)
-        )
-
+    data = _json_body(_post(body, timeout_s))
     content = _message_content(data)
     if content.strip():
         return content
@@ -157,9 +160,7 @@ def _post_chat(
     # Reasoning models can spend the whole budget thinking before answering.
     logger.warning("empty relevance reply, retrying without max_tokens")
     retry = {key: value for key, value in body.items() if key != "max_tokens"}
-    data = _json_body(
-        _post(retry | {"response_format": response_format}, timeout_s)
-    )
+    data = _json_body(_post(retry, timeout_s))
     content = _message_content(data)
     if not content.strip():
         raise ValueError("message content was empty")

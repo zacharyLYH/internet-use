@@ -9,7 +9,7 @@ import app.stt as stt
 from app.fetcher import PageSnapshot
 from app.main import AppSettings, create_app
 from app.pipeline import OrchestratorConfig
-from tests.test_utils import ARTICLE_HTML
+from tests.test_utils import ARTICLE_HTML, EMPTY_HTML
 
 API_KEY = "test-api-key"
 
@@ -33,6 +33,7 @@ def config() -> OrchestratorConfig:
         page_delay_min_s=0.0,
         page_delay_max_s=0.0,
         stt_enabled=False,
+        http_text_enabled=False,
     )
 
 
@@ -46,14 +47,14 @@ def headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"}
 
 
-def snapshot(url: str) -> PageSnapshot:
+def snapshot(url: str, html: str = ARTICLE_HTML) -> PageSnapshot:
     return PageSnapshot(
         requested_url=url,
         final_url=url,
         title="Article",
         status_code=200,
         content_type="text/html",
-        raw_page_html=ARTICLE_HTML,
+        raw_page_html=html,
         render_state="complete",
     )
 
@@ -64,25 +65,28 @@ def configure_stt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(stt, "STT_MODEL", "whisper-1")
 
 
-def test_extract_requires_auth(client: TestClient) -> None:
-    response = client.post("/v1/extract", json={"query": "test"})
+def test_chat_requires_auth(client: TestClient) -> None:
+    response = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "test"}]},
+    )
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthorized"
 
 
-def test_extract_rejects_query_and_url_together(client: TestClient) -> None:
+def test_chat_requires_a_text_message(client: TestClient) -> None:
     response = client.post(
-        "/v1/extract",
+        "/v1/chat/completions",
         headers=headers(),
-        json={"query": "test", "url": "https://example.com/a"},
+        json={"messages": [{"role": "user", "content": ""}]},
     )
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "invalid_request"
 
 
-def test_extract_scrapes_a_direct_url(
+def test_chat_scrapes_a_direct_url(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[str] = []
@@ -96,16 +100,18 @@ def test_extract_scrapes_a_direct_url(
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
 
     response = client.post(
-        "/v1/extract",
+        "/v1/chat/completions",
         headers=headers(),
-        json={"url": "https://example.com/article"},
+        json={
+            "messages": [
+                {"role": "user", "content": "https://example.com/article"}
+            ]
+        },
     )
 
     assert response.status_code == 200
     body = response.json()
-    assert body["outcome"] == "completed"
-    assert body["counts"]["selected"] == 1
-    assert "Article title" in body["pages"][0]["markdown"]
+    assert "Article title" in body["choices"][0]["message"]["content"]
     assert calls == ["https://example.com/article"]
 
 
@@ -249,4 +255,170 @@ def test_transcriptions_reject_oversized_upload(
 
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "request_too_large"
+
+def chat(
+    client: TestClient, content: str, **extra: Any
+) -> Any:
+    payload: dict[str, Any] = {
+        "model": "caller-model",
+        "messages": [{"role": "user", "content": content}],
+    }
+    payload.update(extra)
+    return client.post("/v1/chat/completions", headers=headers(), json=payload)
+
+
+def test_chat_returns_the_openai_envelope(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_target_page",
+        lambda url, *, total_timeout_s=None: snapshot(url),
+    )
+
+    response = chat(client, "https://example.com/article")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {
+        "id",
+        "object",
+        "created",
+        "model",
+        "choices",
+        "usage",
+    }
+    assert body["object"] == "chat.completion"
+    assert body["id"] == (
+        "chatcmpl-" + response.headers["x-request-id"].replace("-", "")
+    )
+    assert body["model"] == "caller-model"
+    assert isinstance(body["created"], int)
+    choice = body["choices"][0]
+    assert choice["index"] == 0
+    assert choice["message"]["role"] == "assistant"
+    assert choice["finish_reason"] == "stop"
+    assert "Article title" in choice["message"]["content"]
+    assert body["usage"] == {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
+def test_chat_defaults_the_model(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_target_page",
+        lambda url, *, total_timeout_s=None: snapshot(url),
+    )
+
+    response = client.post(
+        "/v1/chat/completions",
+        headers=headers(),
+        json={
+            "messages": [
+                {"role": "user", "content": "https://example.com/article"}
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "internet-use"
+
+
+def test_chat_empty_extraction_is_an_empty_answer(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_target_page",
+        lambda url, *, total_timeout_s=None: snapshot(url, EMPTY_HTML),
+    )
+
+    response = chat(client, "https://example.com/empty")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["choices"][0]["message"]["content"] == ""
+    assert body["choices"][0]["finish_reason"] == "stop"
+
+
+def test_chat_joins_pages_in_fetch_order(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits = [
+        {
+            "title": "First",
+            "url": "https://example.com/first",
+            "content": "first",
+        },
+        {
+            "title": "Second",
+            "url": "https://example.com/second",
+            "content": "second",
+        },
+    ]
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": hits},
+    )
+
+    def fake_fetch(url: str, *, total_timeout_s: float | None = None) -> Any:
+        marker = "First" if url.endswith("first") else "Second"
+        html = (
+            f"<html><head><title>{marker}</title></head><body><article>"
+            f"<h1>{marker} title</h1>"
+            f"<p>{marker} first substantive paragraph about the topic"
+            " and its details.</p>"
+            f"<p>{marker} second substantive paragraph with additional"
+            " information.</p>"
+            f"<h2>{marker} details</h2>"
+            f"<p>{marker} more body text that should survive extraction.</p>"
+            "</article></body></html>"
+        )
+        return snapshot(url, html)
+
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = chat(client, "python", max_results=2, max_pages=1)
+
+    assert response.status_code == 200
+    body = response.json()
+    content = body["choices"][0]["message"]["content"]
+    assert content.index("First title") < content.index("Second title")
+    # Both pages are present whole; the last page is not truncated.
+    assert "First more body text that should survive extraction." in content
+    assert "Second more body text that should survive extraction." in content
+
+
+def test_validation_error_carries_the_openai_type(client: TestClient) -> None:
+    response = client.post(
+        "/v1/chat/completions",
+        headers=headers(),
+        json={"messages": []},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert error["type"] == "invalid_request_error"
+    assert error["message"]
+
+
+def test_unauthorized_error_carries_the_openai_type(client: TestClient) -> None:
+    response = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "q"}]},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["type"] == "authentication_error"
+
+
+def test_missing_route_carries_the_openai_type(client: TestClient) -> None:
+    response = client.get("/nope", headers=headers())
+
+    assert response.status_code == 404
+    assert response.json()["error"]["type"] == "not_found_error"
+
 

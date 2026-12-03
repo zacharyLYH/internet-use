@@ -39,7 +39,7 @@ def chat_response(content: str) -> httpx.Response:
     )
 
 
-def patch_post(
+def patch_client(
     monkeypatch: pytest.MonkeyPatch, *responses: httpx.Response
 ) -> list[dict[str, Any]]:
     captured: list[dict[str, Any]] = []
@@ -54,6 +54,12 @@ def patch_post(
     monkeypatch.setattr("app.relevance._get_client", lambda: client)
     monkeypatch.setattr("app.relevance.LLM_API_KEY", "test-key")
     return captured
+
+
+def patch_post(
+    monkeypatch: pytest.MonkeyPatch, *responses: httpx.Response
+) -> list[dict[str, Any]]:
+    return patch_client(monkeypatch, *responses)
 
 
 def payload(captured: list[dict[str, Any]], index: int = 0) -> dict[str, Any]:
@@ -183,14 +189,15 @@ def test_reply_with_no_matching_url_fails_open(
     assert outcome.error_code == "llm_invalid_response"
 
 
-def test_empty_keep_list_drops_everything(
+def test_empty_keep_list_fails_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     patch_post(monkeypatch, chat_response('{"keep": []}'))
 
     outcome = select_relevant_hits("q", [hit("https://a.com/1")])
 
-    assert outcome == RelevanceSelection(frozenset())
+    assert isinstance(outcome, RelevanceFailure)
+    assert outcome.error_code == "llm_empty_selection"
 
 
 def test_fenced_json_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -241,23 +248,22 @@ def test_missing_choices_fails_open(monkeypatch: pytest.MonkeyPatch) -> None:
     assert outcome.error_code == "llm_invalid_response"
 
 
-def test_structured_output_rejection_falls_back_to_json_object(
+def test_structured_output_rejection_fails_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured = patch_post(
         monkeypatch,
         httpx.Response(400, json={"error": "unsupported"}, request=request()),
-        chat_response('{"keep": ["https://a.com/1"]}'),
     )
 
     outcome = select_relevant_hits(
         "q", [hit("https://a.com/1"), hit("https://b.com/2")]
     )
 
-    assert outcome == RelevanceSelection(frozenset({"https://a.com/1"}))
-    assert len(captured) == 2
-    assert payload(captured, 0)["response_format"]["type"] == "json_schema"
-    assert payload(captured, 1)["response_format"] == {"type": "json_object"}
+    assert isinstance(outcome, RelevanceFailure)
+    assert outcome.error_code == "llm_structured_output_unsupported"
+    assert len(captured) == 1
+    assert payload(captured)["response_format"]["type"] == "json_schema"
 
 
 def test_empty_reply_is_retried_without_max_tokens(
