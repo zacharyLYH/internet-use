@@ -17,7 +17,6 @@ MAX_CHROME_PAGE_CHARS = 1_000
 MAX_CHROME_LINE_RATIO = 0.5
 SHORT_LINE_CHARS = 40
 
-# Matches bare and markdown-escaped citation markers: [1], \[1\], [\1].
 CITATION_MARKER = re.compile(r"\\?\[\s*\\?\d+\\?\s*\\?\]")
 # Trafilatura leaves footnote targets as bare parenthesised URLs.
 CITATION_URL = re.compile(
@@ -61,43 +60,43 @@ class CleanFailure:
 CleanOutcome = CleanSuccess | CleanFailure
 
 
-def clean_to_markdown(raw_page_html: str, url: str) -> CleanOutcome:
-    started = time.monotonic()
-    outcome = _clean(raw_page_html, url)
-    duration_ms = elapsed_ms(started)
-    if isinstance(outcome, CleanSuccess):
+def clean_to_markdown(raw_page_html: str, page_url: str) -> CleanOutcome:
+    started_at = time.monotonic()
+    clean_outcome = _clean(raw_page_html, page_url)
+    duration_ms = elapsed_ms(started_at)
+    if isinstance(clean_outcome, CleanSuccess):
         logger.info(
             "clean state=%s source_bytes=%d markdown_bytes=%d duration_ms=%d",
-            outcome.extraction_state,
-            outcome.source_html_bytes,
-            outcome.markdown_bytes,
+            clean_outcome.extraction_state,
+            clean_outcome.source_html_bytes,
+            clean_outcome.markdown_bytes,
             duration_ms,
         )
     else:
         logger.info(
             "clean state=failed error=%s duration_ms=%d",
-            outcome.error_code,
+            clean_outcome.error_code,
             duration_ms,
         )
-    return outcome
+    return clean_outcome
 
 
-def _clean(raw_page_html: object, url: object) -> CleanOutcome:
-    if not isinstance(raw_page_html, str) or not isinstance(url, str):
+def _clean(raw_page_html: object, page_url: object) -> CleanOutcome:
+    if not isinstance(raw_page_html, str) or not isinstance(page_url, str):
         return _failure("invalid_input")
-    target = url.strip()
-    if not is_valid_http_url(target):
+    target_url = page_url.strip()
+    if not is_valid_http_url(target_url):
         return _failure("invalid_input")
     try:
-        source_bytes = len(raw_page_html.encode("utf-8"))
+        source_html_bytes = len(raw_page_html.encode("utf-8"))
     except UnicodeEncodeError:
         return _failure("invalid_input")
     if not raw_page_html.strip():
-        return CleanSuccess("", "empty", source_bytes, 0)
+        return CleanSuccess("", "empty", source_html_bytes, 0)
     try:
-        result = extract(
+        extracted_markdown = extract(
             raw_page_html,
-            url=target,
+            url=target_url,
             output_format="markdown",
             include_comments=False,
             include_tables=False,
@@ -111,69 +110,71 @@ def _clean(raw_page_html: object, url: object) -> CleanOutcome:
     except Exception as exc:
         logger.warning("clean extraction error=%s", type(exc).__name__)
         return _failure("extraction_error")
-    content = _postprocess(result, target) if result is not None else ""
-    if len(content) < MIN_MARKDOWN_CHARS or _is_chrome_only(content):
-        return CleanSuccess("", "empty", source_bytes, 0)
+    if extracted_markdown is None:
+        markdown = ""
+    else:
+        markdown = _postprocess(extracted_markdown, target_url)
+    if len(markdown) < MIN_MARKDOWN_CHARS or _is_chrome_only(markdown):
+        return CleanSuccess("", "empty", source_html_bytes, 0)
     return CleanSuccess(
-        content, "extracted", source_bytes, len(content.encode("utf-8"))
+        markdown, "extracted", source_html_bytes, len(markdown.encode("utf-8"))
     )
 
 
-def _is_chrome_only(text: str) -> bool:
-    if len(text) >= MAX_CHROME_PAGE_CHARS:
+def _is_chrome_only(markdown: str) -> bool:
+    if len(markdown) >= MAX_CHROME_PAGE_CHARS:
         return False
-    lines = [line for line in text.splitlines() if line.strip()]
-    if not lines:
+    content_lines = [line for line in markdown.splitlines() if line.strip()]
+    if not content_lines:
         return True
-    short = sum(1 for line in lines if len(line) < SHORT_LINE_CHARS)
-    return short / len(lines) > MAX_CHROME_LINE_RATIO
+    short_line_count = sum(1 for line in content_lines if len(line) < SHORT_LINE_CHARS)
+    return short_line_count / len(content_lines) > MAX_CHROME_LINE_RATIO
 
 
 def _postprocess(raw_markdown: str, page_url: str) -> str:
-    text = SUP_TAG.sub("", raw_markdown)
-    text = CITATION_MARKER.sub("", text)
-    text = CITATION_URL.sub("", text)
-    text = EDIT_MARKER.sub("", text)
-    text = _strip_references(text)
-    text = _filter_links(text, page_url)
-    text = "\n".join(line.rstrip() for line in text.splitlines())
-    text = BLANK_LINES.sub("\n\n", text).strip()
-    return _cap(text)
+    markdown = SUP_TAG.sub("", raw_markdown)
+    markdown = CITATION_MARKER.sub("", markdown)
+    markdown = CITATION_URL.sub("", markdown)
+    markdown = EDIT_MARKER.sub("", markdown)
+    markdown = _strip_references(markdown)
+    markdown = _filter_links(markdown, page_url)
+    markdown = "\n".join(line.rstrip() for line in markdown.splitlines())
+    markdown = BLANK_LINES.sub("\n\n", markdown).strip()
+    return _cap(markdown)
 
 
-def _filter_links(text: str, page_url: str) -> str:
-    """Keep useful body links, drop noise, and preserve the surrounding prose."""
-    seen: set[str] = set()
+def _filter_links(markdown: str, page_url: str) -> str:
+    seen_urls: set[str] = set()
 
-    def replace(match: re.Match[str]) -> str:
-        label = match.group(1)
-        verdict = classify_link(label, match.group(2), page_url, seen)
-        if verdict == "keep":
-            return match.group(0)
-        if verdict == "drop":
+    def replace_link(link_match: re.Match[str]) -> str:
+        link_text = link_match.group(1)
+        link_verdict = classify_link(link_text, link_match.group(2), page_url, seen_urls)
+        if link_verdict == "keep":
+            return link_match.group(0)
+        if link_verdict == "drop":
             return ""
-        return label
+        return link_text
 
-    filtered = MARKDOWN_LINK.sub(replace, text)
-    filtered = INLINE_SPACE_RUN.sub(" ", filtered)
-    return SPACE_BEFORE_PUNCTUATION.sub(r"\1", filtered)
-
-
-def _strip_references(text: str) -> str:
-    match = FOOTNOTE_START.search(text)
-    if match is None or match.start() < MIN_CONTENT_BEFORE_REFERENCES:
-        return text
-    return text[: match.start()].rstrip()
+    filtered_markdown = MARKDOWN_LINK.sub(replace_link, markdown)
+    filtered_markdown = INLINE_SPACE_RUN.sub(" ", filtered_markdown)
+    return SPACE_BEFORE_PUNCTUATION.sub(r"\1", filtered_markdown)
 
 
-def _cap(text: str) -> str:
-    if len(text) <= MAX_MARKDOWN_CHARS:
-        return text
-    cut = text.rfind("\n\n", 0, MAX_MARKDOWN_CHARS)
-    if cut < MAX_MARKDOWN_CHARS // 2:
-        return text[:MAX_MARKDOWN_CHARS].rstrip()
-    return text[:cut].rstrip()
+def _strip_references(markdown: str) -> str:
+    footnote_match = FOOTNOTE_START.search(markdown)
+    if footnote_match is None or footnote_match.start() < MIN_CONTENT_BEFORE_REFERENCES:
+        return markdown
+    return markdown[: footnote_match.start()].rstrip()
 
 
-def _failure(code: CleanErrorCode) -> CleanFailure:
-    return CleanFailure(code, MESSAGES[code])
+def _cap(markdown: str) -> str:
+    if len(markdown) <= MAX_MARKDOWN_CHARS:
+        return markdown
+    cut_index = markdown.rfind("\n\n", 0, MAX_MARKDOWN_CHARS)
+    if cut_index < MAX_MARKDOWN_CHARS // 2:
+        return markdown[:MAX_MARKDOWN_CHARS].rstrip()
+    return markdown[:cut_index].rstrip()
+
+
+def _failure(error_code: CleanErrorCode) -> CleanFailure:
+    return CleanFailure(error_code, MESSAGES[error_code])

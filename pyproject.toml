@@ -10,10 +10,10 @@ dependencies = [
     "fastapi",
     "httpx",
     "uvicorn[standard]",
-    "beautifulsoup4",
     "trafilatura",
     "patchright",
     "yt-dlp",
+    # Imported by nothing here: FastAPI needs it to accept the audio upload.
     "python-multipart",
 ]
 

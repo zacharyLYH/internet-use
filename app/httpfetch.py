@@ -1,19 +1,8 @@
 """Plain HTTP text extraction, tried before the browser and yt-dlp.
 
-A curl-equivalent GET is by far the cheapest transport: most articles and
-server-rendered community pages (including X/Twitter threads) come back as
-readable prose in about a second. So it runs first for every URL that is not a
-media-only host, and the browser or yt-dlp only run when it comes up short.
-
-Two cheap transports live here:
-
-1. A plain HTTP GET through the same trafilatura cleaner used for rendered
-   pages, with metadata fallbacks for very short posts.
-2. The platform's public JSON when the HTML is walled (Reddit threads, Hacker
-   News items). No credentials and no third-party mirrors.
-
-The request is only made for URLs that resolve to public addresses, and every
-redirect hop is re-checked, so this cannot be used to reach internal services.
+Two transports: a plain GET through the trafilatura cleaner, and the platform's
+public JSON when the HTML is walled (Reddit, Hacker News). Every redirect hop is
+re-checked against the public-address policy.
 """
 
 import html
@@ -29,7 +18,7 @@ from urllib.parse import SplitResult, parse_qs, urljoin
 import httpx
 
 from app.cleaner import CleanFailure, clean_to_markdown
-from app.fetcher import is_public_http_url
+from app.net import HTML_CONTENT_TYPES, USER_AGENT, is_public_http_url, shared_client
 from app.text import clip_line, join_facts, one_line, strip_text
 from app.timing import elapsed_ms
 from app.urls import host_matches, parse_http_url
@@ -40,11 +29,6 @@ HACKER_NEWS_DOMAINS = ("news.ycombinator.com",)
 REDDIT_URL = "https://www.reddit.com"
 HACKER_NEWS_URL = "https://hacker-news.firebaseio.com/v0"
 
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
-)
-HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 DEFAULT_TIMEOUT_S = 10.0
 MAX_REDIRECTS = 3
 MAX_COMMENTS = 20
@@ -92,8 +76,6 @@ MESSAGES: dict[HttpErrorCode, str] = {
 
 logger = logging.getLogger(__name__)
 
-_client: httpx.Client | None = None
-
 
 @dataclass(frozen=True, slots=True)
 class HttpSuccess:
@@ -123,7 +105,7 @@ class _PlatformError(Exception):
 
 
 def extract_http_text(
-    url: str,
+    requested_url: str,
     *,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     client: httpx.Client | None = None,
@@ -131,68 +113,59 @@ def extract_http_text(
     """Read a URL as prose over plain HTTP, then try its JSON API."""
     if timeout_s <= 0:
         raise ValueError("timeout_s must be > 0")
-    started = time.monotonic()
-    outcome = _extract(url, timeout_s, client)
-    _log_outcome(url, outcome, started)
-    return outcome
+    started_at = time.monotonic()
+    http_outcome = _extract(requested_url, timeout_s, client)
+    _log_outcome(requested_url, http_outcome, started_at)
+    return http_outcome
 
 
 def _extract(
-    url: str, timeout_s: float, client: httpx.Client | None
+    requested_url: str, timeout_s: float, client: httpx.Client | None
 ) -> HttpOutcome:
-    parsed = parse_http_url(url)
-    if parsed is None or parsed.hostname is None:
-        return _failure(url, "http_invalid_url")
-    if not is_public_http_url(url):
-        return _failure(url, "http_blocked_destination")
+    parsed_url = parse_http_url(requested_url)
+    if parsed_url is None or parsed_url.hostname is None:
+        return _failure(requested_url, "http_invalid_url")
+    if not is_public_http_url(requested_url):
+        return _failure(requested_url, "http_blocked_destination")
 
-    http = client or _get_client()
-    page = _http_page(http, url, timeout_s)
-    if isinstance(page, HttpSuccess) and page.markdown:
-        return page
+    http_client = client or shared_client("httpfetch", timeout_s=DEFAULT_TIMEOUT_S)
+    page_outcome = _http_page(http_client, requested_url, timeout_s)
+    if isinstance(page_outcome, HttpSuccess) and page_outcome.markdown:
+        return page_outcome
     try:
-        api = _json_page(http, url, parsed, timeout_s)
+        platform_outcome = _json_page(http_client, requested_url, parsed_url, timeout_s)
     except _PlatformError as exc:
-        api = _failure(url, exc.code)
-    if api is not None:
-        return api
-    if isinstance(page, HttpFailure):
-        return page
-    return _failure(url, "http_empty")
+        platform_outcome = _failure(requested_url, exc.code)
+    if platform_outcome is not None:
+        return platform_outcome
+    if isinstance(page_outcome, HttpFailure):
+        return page_outcome
+    return _failure(requested_url, "http_empty")
 
 
-def _log_outcome(url: str, outcome: HttpOutcome, started: float) -> None:
-    parsed = parse_http_url(url)
-    host = (parsed.hostname or "") if parsed is not None else ""
-    duration_ms = elapsed_ms(started)
-    if isinstance(outcome, HttpSuccess):
+def _log_outcome(requested_url: str, http_outcome: HttpOutcome, started_at: float) -> None:
+    parsed_url = parse_http_url(requested_url)
+    hostname = (parsed_url.hostname or "") if parsed_url is not None else ""
+    duration_ms = elapsed_ms(started_at)
+    if isinstance(http_outcome, HttpSuccess):
         logger.info(
             "http host=%s source=%s chars=%d duration_ms=%d",
-            host,
-            outcome.source,
-            len(outcome.markdown),
+            hostname,
+            http_outcome.source,
+            len(http_outcome.markdown),
             duration_ms,
         )
     else:
         logger.info(
             "http host=%s error=%s duration_ms=%d",
-            host,
-            outcome.error_code,
+            hostname,
+            http_outcome.error_code,
             duration_ms,
         )
 
 
-def _get_client() -> httpx.Client:
-    """Shared client. Redirects stay on for the JSON calls; the HTML GET turns
-    them off per request so every hop can be vetted."""
-    global _client
-    if _client is None:
-        _client = httpx.Client(timeout=DEFAULT_TIMEOUT_S, follow_redirects=True)
-    return _client
-
-
-def _failure(url: str, code: HttpErrorCode) -> HttpFailure:
-    return HttpFailure(url, code, MESSAGES[code])
+def _failure(requested_url: str, error_code: HttpErrorCode) -> HttpFailure:
+    return HttpFailure(requested_url, error_code, MESSAGES[error_code])
 
 
 def _status_error(status_code: int) -> HttpErrorCode | None:
@@ -207,39 +180,39 @@ def _status_error(status_code: int) -> HttpErrorCode | None:
 
 
 def _http_page(
-    client: httpx.Client, url: str, timeout_s: float
+    http_client: httpx.Client, requested_url: str, timeout_s: float
 ) -> HttpOutcome:
     """Plain HTTP GET plus the normal cleaner. No browser, no JavaScript."""
     try:
-        response = _follow(client, url, timeout_s)
+        main_response = _follow(http_client, requested_url, timeout_s)
     except httpx.HTTPError:
-        return _failure(url, "http_unavailable")
-    if isinstance(response, HttpFailure):
-        return response
+        return _failure(requested_url, "http_unavailable")
+    if isinstance(main_response, HttpFailure):
+        return main_response
 
-    final_url = str(response.url)
-    cleaned = clean_to_markdown(response.text, final_url)
-    if isinstance(cleaned, CleanFailure):
-        return _failure(url, "http_unavailable")
+    final_url = str(main_response.url)
+    clean_outcome = clean_to_markdown(main_response.text, final_url)
+    if isinstance(clean_outcome, CleanFailure):
+        return _failure(requested_url, "http_unavailable")
     return HttpSuccess(
-        requested_url=url,
+        requested_url=requested_url,
         final_url=final_url,
-        title=_page_title(response.text),
-        markdown=cleaned.markdown_content or _meta_markdown(response.text),
+        title=_page_title(main_response.text),
+        markdown=clean_outcome.markdown_content or _meta_markdown(main_response.text),
         source="http",
     )
 
 
 def _follow(
-    client: httpx.Client, url: str, timeout_s: float
+    http_client: httpx.Client, requested_url: str, timeout_s: float
 ) -> httpx.Response | HttpFailure:
     """GET with a small redirect budget, re-checking every hop's destination."""
-    current = url
+    current_url = requested_url
     for _ in range(MAX_REDIRECTS + 1):
-        if not is_public_http_url(current):
-            return _failure(url, "http_blocked_destination")
-        response = client.get(
-            current,
+        if not is_public_http_url(current_url):
+            return _failure(requested_url, "http_blocked_destination")
+        main_response = http_client.get(
+            current_url,
             headers={
                 "User-Agent": USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
@@ -247,259 +220,266 @@ def _follow(
             timeout=timeout_s,
             follow_redirects=False,
         )
-        if response.is_redirect:
-            location = response.headers.get("location", "")
-            if not location:
-                return _failure(url, "http_unavailable")
-            current = urljoin(current, location)
+        if main_response.is_redirect:
+            redirect_location = main_response.headers.get("location", "")
+            if not redirect_location:
+                return _failure(requested_url, "http_unavailable")
+            current_url = urljoin(current_url, redirect_location)
             continue
-        error = _status_error(response.status_code)
-        if error is not None:
-            return _failure(url, error)
-        content_type = (response.headers.get("content-type") or "").split(";")[0]
-        if content_type.strip() not in ("", *HTML_CONTENT_TYPES):
-            return _failure(url, "http_unavailable")
-        return response
-    return _failure(url, "http_unavailable")
+        status_error = _status_error(main_response.status_code)
+        if status_error is not None:
+            return _failure(requested_url, status_error)
+        document_content_type = (main_response.headers.get("content-type") or "").split(";")[0]
+        if document_content_type.strip() not in ("", *HTML_CONTENT_TYPES):
+            return _failure(requested_url, "http_unavailable")
+        return main_response
+    return _failure(requested_url, "http_unavailable")
 
 
 def _meta_markdown(raw_html: str) -> str:
     """Short posts can fall below the cleaner's minimum; keep their summary."""
-    head = raw_html[:20000]
-    for pattern in (_OG_DESCRIPTION, _META_DESCRIPTION):
-        match = pattern.search(head)
-        if match is None:
+    head_html = raw_html[:20000]
+    for meta_pattern in (_OG_DESCRIPTION, _META_DESCRIPTION):
+        meta_match = meta_pattern.search(head_html)
+        if meta_match is None:
             continue
-        text = one_line(html.unescape(match.group(1)))
-        if len(text) >= MIN_META_CHARS:
-            return clip_line(text, MAX_META_CHARS)
+        summary_text = one_line(html.unescape(meta_match.group(1)))
+        if len(summary_text) >= MIN_META_CHARS:
+            return clip_line(summary_text, MAX_META_CHARS)
     return ""
 
 
 def _page_title(raw_html: str) -> str:
-    head = raw_html[:20000]
-    match = _OG_TITLE.search(head) or _TITLE_TAG.search(head)
-    if match is None:
+    head_html = raw_html[:20000]
+    title_match = _OG_TITLE.search(head_html) or _TITLE_TAG.search(head_html)
+    if title_match is None:
         return ""
-    return clip_line(one_line(html.unescape(match.group(1))), MAX_TITLE_CHARS)
+    return clip_line(one_line(html.unescape(title_match.group(1))), MAX_TITLE_CHARS)
 
 
 def _json_page(
-    client: httpx.Client, url: str, parsed: SplitResult, timeout_s: float
+    http_client: httpx.Client, requested_url: str, parsed_url: SplitResult, timeout_s: float
 ) -> HttpOutcome | None:
     """Platform JSON for hosts whose HTML is walled. None when unsupported."""
-    host = parsed.hostname or ""
-    if host_matches(host, REDDIT_DOMAINS):
-        post_id = _reddit_id(host, parsed.path)
-        if post_id is None:
+    hostname = parsed_url.hostname or ""
+    if host_matches(hostname, REDDIT_DOMAINS):
+        reddit_post_id = _reddit_id(hostname, parsed_url.path)
+        if reddit_post_id is None:
             return None
-        return _reddit_post(client, url, post_id, timeout_s)
-    if host_matches(host, HACKER_NEWS_DOMAINS):
-        item_id = _hacker_news_id(parsed.path, parsed.query)
-        if item_id is None:
+        return _reddit_post(http_client, requested_url, reddit_post_id, timeout_s)
+    if host_matches(hostname, HACKER_NEWS_DOMAINS):
+        hn_item_id = _hacker_news_id(parsed_url.path, parsed_url.query)
+        if hn_item_id is None:
             return None
-        return _hacker_news_post(client, url, item_id, timeout_s)
+        return _hacker_news_post(http_client, requested_url, hn_item_id, timeout_s)
     return None
 
 
 def _reddit_id(host: str, path: str) -> str | None:
-    segments = [segment for segment in path.split("/") if segment]
+    path_segments = [segment for segment in path.split("/") if segment]
     if host_matches(host, ("redd.it",)):
-        return segments[0] if segments and _POST_ID.match(segments[0]) else None
-    for index, segment in enumerate(segments):
-        if segment != "comments" or index + 1 >= len(segments):
+        return path_segments[0] if path_segments and _POST_ID.match(path_segments[0]) else None
+    for index, segment in enumerate(path_segments):
+        if segment != "comments" or index + 1 >= len(path_segments):
             continue
-        candidate = segments[index + 1]
-        if _POST_ID.match(candidate):
-            return candidate
+        candidate_id = path_segments[index + 1]
+        if _POST_ID.match(candidate_id):
+            return candidate_id
     return None
 
 
-def _hacker_news_id(path: str, query: str) -> str | None:
+def _hacker_news_id(path: str, url_query: str) -> str | None:
     if not path.startswith("/item"):
         return None
-    values = parse_qs(query).get("id", [])
-    candidate = values[0] if values else ""
-    return candidate if candidate.isdigit() else None
+    id_values = parse_qs(url_query).get("id", [])
+    candidate_id = id_values[0] if id_values else ""
+    return candidate_id if candidate_id.isdigit() else None
 
 
 def _reddit_post(
-    client: httpx.Client, url: str, post_id: str, timeout_s: float
+    http_client: httpx.Client, requested_url: str, post_id: str, timeout_s: float
 ) -> HttpOutcome:
-    payload = _json(
-        client,
+    thread_payload = _json(
+        http_client,
         f"{REDDIT_URL}/comments/{post_id}.json",
         params={"limit": str(MAX_COMMENTS), "raw_json": "1", "depth": "1"},
         timeout_s=timeout_s,
     )
-    post = _reddit_post_data(payload)
-    if post is None:
-        return _failure(url, "http_not_found")
+    post_data = _reddit_post_data(thread_payload)
+    if post_data is None:
+        return _failure(requested_url, "http_not_found")
 
     title = clip_line(
-        strip_text(post.get("title")) or f"Reddit post {post_id}", MAX_TITLE_CHARS
+        strip_text(post_data.get("title")) or f"Reddit post {post_id}", MAX_TITLE_CHARS
     )
-    author = strip_text(post.get("author"))
-    permalink = strip_text(post.get("permalink"))
-    final_url = f"{REDDIT_URL}{permalink}" if permalink else url
-    external = strip_text(post.get("url_overridden_by_dest")) or strip_text(
-        post.get("url")
+    author = strip_text(post_data.get("author"))
+    permalink = strip_text(post_data.get("permalink"))
+    final_url = f"{REDDIT_URL}{permalink}" if permalink else requested_url
+    external_link = strip_text(post_data.get("url_overridden_by_dest")) or strip_text(
+        post_data.get("url")
     )
     return _post_page(
-        url=url,
+        url=requested_url,
         final_url=final_url,
         title=title,
         facts=join_facts(
             (
-                strip_text(post.get("subreddit_name_prefixed")) or "reddit",
+                strip_text(post_data.get("subreddit_name_prefixed")) or "reddit",
                 f"u/{author}" if author else "",
-                _count_fact(post.get("score"), "point", "points"),
-                _count_fact(post.get("num_comments"), "comment", "comments"),
-                _date_unix(post.get("created_utc")),
+                _count_fact(post_data.get("score"), "point", "points"),
+                _count_fact(post_data.get("num_comments"), "comment", "comments"),
+                _date_unix(post_data.get("created_utc")),
             )
         ),
-        link=external if external != final_url else "",
-        body=_html_text(post.get("selftext")),
-        comments=_reddit_comments(payload),
+        link=external_link if external_link != final_url else "",
+        body=_html_text(post_data.get("selftext")),
+        comments=_reddit_comments(thread_payload),
         source="reddit_json",
     )
 
 
-def _reddit_post_data(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    listings = payload.get("_listings")
-    if not isinstance(listings, list) or not listings:
+def _reddit_post_data(thread_payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    thread_listings = thread_payload.get("_listings")
+    if not isinstance(thread_listings, list) or not thread_listings:
         return None
-    children = _mapping(_mapping(listings[0]).get("data")).get("children")
-    if not isinstance(children, list) or not children:
+    post_children = _mapping(_mapping(thread_listings[0]).get("data")).get("children")
+    if not isinstance(post_children, list) or not post_children:
         return None
-    return _mapping(_mapping(children[0]).get("data")) or None
+    return _mapping(_mapping(post_children[0]).get("data")) or None
 
 
-def _reddit_comments(payload: Mapping[str, Any]) -> list[str]:
-    listings = payload.get("_listings")
-    if not isinstance(listings, list) or len(listings) < 2:
+def _reddit_comments(thread_payload: Mapping[str, Any]) -> list[str]:
+    thread_listings = thread_payload.get("_listings")
+    if not isinstance(thread_listings, list) or len(thread_listings) < 2:
         return []
-    children = _mapping(_mapping(listings[1]).get("data")).get("children")
-    if not isinstance(children, list):
+    comment_children = _mapping(_mapping(thread_listings[1]).get("data")).get("children")
+    if not isinstance(comment_children, list):
         return []
-    lines: list[str] = []
-    for child in children:
-        if len(lines) >= MAX_COMMENTS:
+    comment_lines: list[str] = []
+    for comment_child in comment_children:
+        if len(comment_lines) >= MAX_COMMENTS:
             break
-        entry = _mapping(child)
-        if strip_text(entry.get("kind")) != "t1":
+        comment_entry = _mapping(comment_child)
+        if strip_text(comment_entry.get("kind")) != "t1":
             continue
-        data = _mapping(entry.get("data"))
-        body = _html_text(data.get("body"))
-        if not body:
+        comment_data = _mapping(comment_entry.get("data"))
+        comment_body = _html_text(comment_data.get("body"))
+        if not comment_body:
             continue
-        author = strip_text(data.get("author"))
-        score = _count_fact(data.get("score"), "point", "points")
-        lines.append(_comment_line(f"u/{author}" if author else "", score, body))
-    return lines
+        author = strip_text(comment_data.get("author"))
+        score = _count_fact(comment_data.get("score"), "point", "points")
+        comment_lines.append(
+            _comment_line(f"u/{author}" if author else "", score, comment_body)
+        )
+    return comment_lines
 
 
 def _hacker_news_post(
-    client: httpx.Client, url: str, item_id: str, timeout_s: float
+    http_client: httpx.Client, requested_url: str, item_id: str, timeout_s: float
 ) -> HttpOutcome:
-    story = _json(
-        client,
+    item_payload = _json(
+        http_client,
         f"{HACKER_NEWS_URL}/item/{item_id}.json",
         params=None,
         timeout_s=timeout_s,
     )
-    if not strip_text(story.get("title")) and not strip_text(story.get("text")):
-        return _failure(url, "http_not_found")
+    if not strip_text(item_payload.get("title")) and not strip_text(item_payload.get("text")):
+        return _failure(requested_url, "http_not_found")
 
     title = clip_line(
-        strip_text(story.get("title")) or f"Hacker News item {item_id}",
+        strip_text(item_payload.get("title")) or f"Hacker News item {item_id}",
         MAX_TITLE_CHARS,
     )
     final_url = f"https://news.ycombinator.com/item?id={item_id}"
-    author = strip_text(story.get("by"))
+    author = strip_text(item_payload.get("by"))
     return _post_page(
-        url=url,
+        url=requested_url,
         final_url=final_url,
         title=title,
         facts=join_facts(
             (
                 f"by {author}" if author else "",
-                _count_fact(story.get("score"), "point", "points"),
-                _count_fact(story.get("descendants"), "comment", "comments"),
-                _date_unix(story.get("time")),
+                _count_fact(item_payload.get("score"), "point", "points"),
+                _count_fact(item_payload.get("descendants"), "comment", "comments"),
+                _date_unix(item_payload.get("time")),
             )
         ),
-        link=strip_text(story.get("url")),
-        body=_html_text(story.get("text")),
-        comments=_hacker_news_comments(client, story, timeout_s),
+        link=strip_text(item_payload.get("url")),
+        body=_html_text(item_payload.get("text")),
+        comments=_hacker_news_comments(http_client, item_payload, timeout_s),
         source="hacker_news",
     )
 
 
 def _hacker_news_comments(
-    client: httpx.Client, story: Mapping[str, Any], timeout_s: float
+    http_client: httpx.Client, item_payload: Mapping[str, Any], timeout_s: float
 ) -> list[str]:
-    kids = story.get("kids")
-    if not isinstance(kids, list):
+    child_item_ids = item_payload.get("kids")
+    if not isinstance(child_item_ids, list):
         return []
-    lines: list[str] = []
-    for kid in kids:
-        if len(lines) >= MAX_COMMENTS:
+    comment_lines: list[str] = []
+    for child_item_id in child_item_ids:
+        if len(comment_lines) >= MAX_COMMENTS:
             break
-        if not isinstance(kid, int):
+        if not isinstance(child_item_id, int):
             continue
         try:
-            comment = _json(
-                client,
-                f"{HACKER_NEWS_URL}/item/{kid}.json",
+            comment_payload = _json(
+                http_client,
+                f"{HACKER_NEWS_URL}/item/{child_item_id}.json",
                 params=None,
                 timeout_s=timeout_s,
             )
         except _PlatformError:
+            logger.debug(
+                "hacker news comment unavailable item=%s", child_item_id, exc_info=True
+            )
             continue
-        body = _html_text(comment.get("text"))
-        if body:
-            lines.append(_comment_line(strip_text(comment.get("by")), "", body))
-    return lines
+        comment_body = _html_text(comment_payload.get("text"))
+        if comment_body:
+            comment_lines.append(
+                _comment_line(strip_text(comment_payload.get("by")), "", comment_body)
+            )
+    return comment_lines
 
 
-def _comment_line(author: str, score: str, body: str) -> str:
+def _comment_line(author: str, score_text: str, comment_body: str) -> str:
     """One comment as a markdown bullet, e.g. ``- **u/bob** (5 points): ...``."""
-    label = f"- **{author}**" if author else "- **comment**"
-    if score:
-        label = f"{label} ({score})"
-    return f"{label}: {body}"
+    line_label = f"- **{author}**" if author else "- **comment**"
+    if score_text:
+        line_label = f"{line_label} ({score_text})"
+    return f"{line_label}: {comment_body}"
 
 
 def _json(
-    client: httpx.Client,
-    url: str,
+    http_client: httpx.Client,
+    request_url: str,
     *,
     params: Mapping[str, str] | None,
     timeout_s: float,
 ) -> Mapping[str, Any]:
     try:
-        response = client.get(
-            url,
+        http_response = http_client.get(
+            request_url,
             params=params,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
             timeout=timeout_s,
         )
     except httpx.HTTPError as exc:
         raise _PlatformError("http_unavailable") from exc
-    error = _status_error(response.status_code)
-    if error is not None:
-        raise _PlatformError(error)
+    status_error = _status_error(http_response.status_code)
+    if status_error is not None:
+        raise _PlatformError(status_error)
     try:
-        payload: Any = response.json()
+        reply_payload: Any = http_response.json()
     except ValueError as exc:
         raise _PlatformError("http_unavailable") from exc
-    if isinstance(payload, list):
+    if isinstance(reply_payload, list):
         # Reddit answers a thread as [post listing, comment listing].
-        return {"_listings": payload}
-    if not isinstance(payload, Mapping):
+        return {"_listings": reply_payload}
+    if not isinstance(reply_payload, Mapping):
         raise _PlatformError("http_unavailable")
-    return payload
+    return reply_payload
 
 
 def _post_page(
@@ -513,45 +493,44 @@ def _post_page(
     comments: list[str],
     source: HttpSource,
 ) -> HttpSuccess:
-    """Render a platform post as the markdown page it becomes."""
-    lines = [f"# {title}"]
+    markdown_lines = [f"# {title}"]
     if facts:
-        lines.extend(("", facts))
+        markdown_lines.extend(("", facts))
     if link:
-        lines.extend(("", f"Link: {link}"))
+        markdown_lines.extend(("", f"Link: {link}"))
     if body:
-        lines.extend(("", body))
+        markdown_lines.extend(("", body))
     if comments:
-        lines.extend(("", "## Comments", "", *comments))
-    lines.extend(("", final_url))
+        markdown_lines.extend(("", "## Comments", "", *comments))
+    markdown_lines.extend(("", final_url))
     return HttpSuccess(
         requested_url=url,
         final_url=final_url,
         title=title,
-        markdown="\n".join(lines).strip(),
+        markdown="\n".join(markdown_lines).strip(),
         source=source,
     )
 
 
-def _mapping(value: object) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
+def _mapping(candidate: object) -> Mapping[str, Any]:
+    return candidate if isinstance(candidate, Mapping) else {}
 
 
-def _html_text(value: object) -> str:
-    text = html.unescape(_TAG.sub(" ", strip_text(value)))
-    return clip_line(one_line(text), MAX_COMMENT_CHARS)
+def _html_text(raw_text: object) -> str:
+    plain_text = html.unescape(_TAG.sub(" ", strip_text(raw_text)))
+    return clip_line(one_line(plain_text), MAX_COMMENT_CHARS)
 
 
-def _date_unix(value: object) -> str:
-    if not isinstance(value, (int, float)):
+def _date_unix(unix_seconds: object) -> str:
+    if not isinstance(unix_seconds, (int, float)):
         return ""
     try:
-        return datetime.fromtimestamp(float(value), tz=UTC).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(float(unix_seconds), tz=UTC).strftime("%Y-%m-%d")
     except (OverflowError, OSError, ValueError):
         return ""
 
 
-def _count_fact(value: object, singular: str, plural: str) -> str:
-    if not isinstance(value, int) or value < 0:
+def _count_fact(count: object, singular_label: str, plural_label: str) -> str:
+    if not isinstance(count, int) or count < 0:
         return ""
-    return f"{value} {singular if value == 1 else plural}"
+    return f"{count} {singular_label if count == 1 else plural_label}"

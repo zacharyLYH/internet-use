@@ -258,7 +258,11 @@ def test_direct_article_end_to_end(
     events = _events(client, response)
     event_types = [event for event, _ in events]
     assert event_types[:2] == ["api.ingress", "api.auth_succeeded"]
-    assert event_types[2] == "request.started"
+    assert event_types[2:5] == [
+        "request.received",
+        "request.dequeued",
+        "request.started",
+    ]
     assert event_types[-1] == "request.completed"
     assert "search." not in " ".join(event_types)
     assert "fetch.completed" in event_types

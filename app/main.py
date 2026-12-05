@@ -1,12 +1,11 @@
 import logging
-import os
 import tempfile
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, File, Form, Request, Response, UploadFile
@@ -19,12 +18,14 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from app import stt
 from app.auth import is_authorized, load_api_keys
+from app.envconfig import EnvOverride, read_overrides
 from app.fetcher import shutdown_fetcher
 from app.orchestrator import (
     Orchestrator,
     QueueExpiredError,
     QueueFullError,
     QueueStoppedError,
+    RequestDeadlineError,
     RequestQueue,
 )
 from app.pipeline import (
@@ -33,22 +34,38 @@ from app.pipeline import (
     OrchestratorConfig,
     PipelineError,
 )
-from app.tracer import TraceError, close_tracer, init_tracer, write_event
+from app.tracer import (
+    DEFAULT_TRACE_DB_PATH,
+    TraceError,
+    close_tracer,
+    init_tracer,
+    write_event,
+)
 from app.urls import is_valid_http_url
 
 logger = logging.getLogger(__name__)
 
-# Used when a chat caller does not name a model. There is no upstream chat
-# model here; the extraction pipeline is the "model".
+# Stands in for a chat model name: the extraction pipeline is the "model".
 DEFAULT_CHAT_MODEL = "internet-use"
+
+_ENV_OVERRIDES: dict[str, EnvOverride] = {
+    "trace_db_path": EnvOverride("TRACE_DB_PATH", Path),
+    "api_keys_file": EnvOverride("API_KEYS_FILE", Path),
+    "queue_max_size": EnvOverride("QUEUE_MAX_SIZE", int),
+    "queue_wait_s": EnvOverride("QUEUE_WAIT_S", float),
+    "queue_workers": EnvOverride("QUEUE_WORKERS", int),
+    "max_request_bytes": EnvOverride("MAX_REQUEST_BYTES", int),
+    "max_audio_bytes": EnvOverride("MAX_AUDIO_BYTES", int),
+}
 
 
 @dataclass(frozen=True, slots=True)
 class AppSettings:
-    trace_db_path: Path
-    api_keys_file: Path
+    trace_db_path: Path = DEFAULT_TRACE_DB_PATH
+    api_keys_file: Path = Path("data/api_keys.txt")
     queue_max_size: int = 100
     queue_wait_s: float = 30.0
+    queue_workers: int = 4
     max_request_bytes: int = 1_000_000
     max_audio_bytes: int = 25_000_000
 
@@ -57,6 +74,8 @@ class AppSettings:
             raise ValueError("queue_max_size must be >= 1")
         if self.queue_wait_s <= 0:
             raise ValueError("queue_wait_s must be > 0")
+        if self.queue_workers < 1:
+            raise ValueError("queue_workers must be >= 1")
         if self.max_request_bytes < 1:
             raise ValueError("max_request_bytes must be >= 1")
         if self.max_audio_bytes < 1:
@@ -64,16 +83,8 @@ class AppSettings:
 
     @classmethod
     def from_env(cls) -> Self:
-        return cls(
-            trace_db_path=Path(
-                os.getenv("TRACE_DB_PATH", "data/traces.sqlite3")
-            ),
-            api_keys_file=Path(os.getenv("API_KEYS_FILE", "data/api_keys.txt")),
-            queue_max_size=int(os.getenv("QUEUE_MAX_SIZE", "100")),
-            queue_wait_s=float(os.getenv("QUEUE_WAIT_S", "30")),
-            max_request_bytes=int(os.getenv("MAX_REQUEST_BYTES", "1000000")),
-            max_audio_bytes=int(os.getenv("MAX_AUDIO_BYTES", "25000000")),
-        )
+        """Defaults live on the dataclass; the environment only overrides them."""
+        return replace(cls(), **read_overrides(_ENV_OVERRIDES))
 
 
 class ApiError(Exception):
@@ -129,11 +140,9 @@ class ChatCompletionUsage(BaseModel):
 
 
 class ChatCompletionResponse(BaseModel):
-    """The OpenAI chat-completion envelope.
+    """The OpenAI chat-completion envelope, carrying only the rendered Markdown.
 
-    This endpoint returns the rendered Markdown only. Per-page diagnostics
-    (status, errors, media) are written to the trace database, not repeated
-    in the response.
+    Per-page diagnostics go to the trace database instead of the response.
     """
 
     id: str
@@ -149,146 +158,85 @@ class TranscriptionResponse(BaseModel):
 
 
 def create_app(
-    settings: AppSettings | None = None,
+    app_settings: AppSettings | None = None,
     orchestrator_config: OrchestratorConfig | None = None,
 ) -> FastAPI:
-    resolved = settings or AppSettings.from_env()
-    config = orchestrator_config or OrchestratorConfig.from_env()
+    resolved_settings = app_settings or AppSettings.from_env()
+    orchestrator_settings = orchestrator_config or OrchestratorConfig.from_env()
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         try:
-            init_tracer(resolved.trace_db_path)
-            api_keys = load_api_keys(resolved.api_keys_file)
+            init_tracer(resolved_settings.trace_db_path)
+            api_keys = load_api_keys(resolved_settings.api_keys_file)
         except Exception:
             close_tracer()
             raise
         request_queue = RequestQueue(
-            Orchestrator(config),
-            max_size=resolved.queue_max_size,
-            wait_s=resolved.queue_wait_s,
+            Orchestrator(orchestrator_settings),
+            max_size=resolved_settings.queue_max_size,
+            wait_s=resolved_settings.queue_wait_s,
+            workers=resolved_settings.queue_workers,
+            request_timeout_s=orchestrator_settings.request_timeout_s,
             on_worker_stop=shutdown_fetcher,
         )
         request_queue.start()
-        app.state.api_keys = api_keys
-        app.state.request_queue = request_queue
-        app.state.settings = resolved
+        fastapi_app.state.api_keys = api_keys
+        fastapi_app.state.request_queue = request_queue
+        fastapi_app.state.settings = resolved_settings
         try:
             yield
         finally:
             request_queue.stop()
             close_tracer()
 
-    app = FastAPI(title="internet-use", lifespan=lifespan)
+    fastapi_app = FastAPI(title="internet-use", lifespan=lifespan)
 
-    @app.middleware("http")
+    @fastapi_app.middleware("http")
     async def ingress(
         request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        request_id = uuid4()
-        request.state.request_id = request_id
-        failure = await _record(
-            request_id,
-            "api.ingress",
-            {
-                "method": request.method,
-                "path": request.url.path,
-                "source_ip": request.client.host if request.client else "",
-                "user_agent": request.headers.get("user-agent", "")[:300],
-            },
-        )
-        if failure is not None:
-            return failure
+        return await _ingress(request, call_next, resolved_settings)
 
-        if request.url.path == "/health":
-            response = await call_next(request)
-            response.headers["X-Request-ID"] = str(request_id)
-            return response
-
-        limit = (
-            resolved.max_audio_bytes
-            if request.url.path == "/audio/transcriptions"
-            or request.url.path == "/v1/audio/transcriptions"
-            else resolved.max_request_bytes
-        )
-        if _body_too_large(request.headers.get("content-length"), limit):
-            failure = await _record(
-                request_id, "request.rejected", {"reason": "body_too_large"}
-            )
-            if failure is not None:
-                return failure
-            return _error_response(
-                413, request_id, "request_too_large", "Request body is too large."
-            )
-
-        authorized = is_authorized(
-            request.headers.get("authorization"), request.app.state.api_keys
-        )
-        if not authorized:
-            failure = await _record(
-                request_id,
-                "api.auth_rejected",
-                {"reason": "missing_or_invalid"},
-            )
-            if failure is not None:
-                return failure
-            return _error_response(
-                401, request_id, "unauthorized", "A valid API key is required."
-            )
-
-        failure = await _record(request_id, "api.auth_succeeded", {})
-        if failure is not None:
-            return failure
-
-        try:
-            response = await call_next(request)
-        except Exception:
-            logger.exception("unhandled request error")
-            return _error_response(
-                500, request_id, "internal_error", "The request failed."
-            )
-        response.headers["X-Request-ID"] = str(request_id)
-        return response
-
-    @app.exception_handler(ApiError)
-    async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
+    @fastapi_app.exception_handler(ApiError)
+    async def api_error_handler(request: Request, error: ApiError) -> JSONResponse:
         return _error_response(
-            exc.status_code, _request_id(request), exc.code, exc.message
+            error.status_code, _request_id(request), error.code, error.message
         )
 
-    @app.exception_handler(RequestValidationError)
+    @fastapi_app.exception_handler(RequestValidationError)
     async def validation_error_handler(
-        request: Request, exc: RequestValidationError
+        request: Request, error: RequestValidationError
     ) -> JSONResponse:
         request_id = _request_id(request)
-        failure = await _record(request_id, "request.validation_failed", {})
-        if failure is not None:
-            return failure
+        trace_failure = await _record(request_id, "request.validation_failed", {})
+        if trace_failure is not None:
+            return trace_failure
         return _error_response(
             400, request_id, "invalid_request", "Request body is invalid."
         )
 
-    @app.exception_handler(StarletteHTTPException)
+    @fastapi_app.exception_handler(StarletteHTTPException)
     async def http_error_handler(
-        request: Request, exc: StarletteHTTPException
+        request: Request, error: StarletteHTTPException
     ) -> JSONResponse:
-        code = "not_found" if exc.status_code == 404 else "http_error"
+        error_code = "not_found" if error.status_code == 404 else "http_error"
         return _error_response(
-            exc.status_code, _request_id(request), code, "Request failed."
+            error.status_code, _request_id(request), error_code, "Request failed."
         )
 
-    @app.get("/health")
+    @fastapi_app.get("/health")
     def health() -> Health:
         return Health(status="ok")
 
-    @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
+    @fastapi_app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
     def chat_completions(
-        payload: ChatCompletionRequest, request: Request
+        chat_request: ChatCompletionRequest, request: Request
     ) -> ChatCompletionResponse:
-        result = _submit(request, _extract_request_from_chat(payload))
-        return _chat_completion(result, model=payload.model)
+        extract_response = _submit(request, _extract_request_from_chat(chat_request))
+        return _chat_completion(extract_response, model=chat_request.model)
 
-    @app.post(
+    @fastapi_app.post(
         "/v1/audio/transcriptions", response_model=TranscriptionResponse
     )
     def audio_transcriptions(
@@ -301,17 +249,92 @@ def create_app(
         return _transcribe_upload(
             request,
             file,
-            language=language or config.stt_language or None,
+            language=language or orchestrator_settings.stt_language or None,
             response_format=response_format,
-            timeout_s=config.stt_timeout_s,
+            timeout_s=orchestrator_settings.stt_timeout_s,
         )
 
-    return app
+    return fastapi_app
+
+
+async def _ingress(
+    request: Request,
+    call_next: RequestResponseEndpoint,
+    app_settings: AppSettings,
+) -> Response:
+    """Trace, size-check, and authenticate before the route runs.
+
+    Returns the error response instead of raising: user middleware sits outside
+    Starlette's exception handlers.
+    """
+    request_id = uuid4()
+    request.state.request_id = request_id
+    trace_failure = await _record(
+        request_id,
+        "api.ingress",
+        {
+            "method": request.method,
+            "path": request.url.path,
+            "source_ip": request.client.host if request.client else "",
+            "user_agent": request.headers.get("user-agent", "")[:300],
+        },
+    )
+    if trace_failure is not None:
+        return trace_failure
+
+    if request.url.path == "/health":
+        route_response = await call_next(request)
+        route_response.headers["X-Request-ID"] = str(request_id)
+        return route_response
+
+    body_limit_bytes = (
+        app_settings.max_audio_bytes
+        if request.url.path in ("/audio/transcriptions", "/v1/audio/transcriptions")
+        else app_settings.max_request_bytes
+    )
+    if _body_too_large(request.headers.get("content-length"), body_limit_bytes):
+        trace_failure = await _record(
+            request_id, "request.rejected", {"reason": "body_too_large"}
+        )
+        if trace_failure is not None:
+            return trace_failure
+        return _error_response(
+            413, request_id, "request_too_large", "Request body is too large."
+        )
+
+    request_authorized = is_authorized(
+        request.headers.get("authorization"), request.app.state.api_keys
+    )
+    if not request_authorized:
+        trace_failure = await _record(
+            request_id,
+            "api.auth_rejected",
+            {"reason": "missing_or_invalid"},
+        )
+        if trace_failure is not None:
+            return trace_failure
+        return _error_response(
+            401, request_id, "unauthorized", "A valid API key is required."
+        )
+
+    trace_failure = await _record(request_id, "api.auth_succeeded", {})
+    if trace_failure is not None:
+        return trace_failure
+
+    try:
+        route_response = await call_next(request)
+    except Exception:
+        logger.exception("unhandled request error")
+        return _error_response(
+            500, request_id, "internal_error", "The request failed."
+        )
+    route_response.headers["X-Request-ID"] = str(request_id)
+    return route_response
 
 
 def _transcribe_upload(
     request: Request,
-    upload: UploadFile,
+    audio_upload: UploadFile,
     *,
     language: str | None,
     response_format: str | None,
@@ -325,145 +348,157 @@ def _transcribe_upload(
         raise ApiError(
             503, "stt_not_configured", "STT endpoint is not configured."
         )
-    settings: AppSettings = request.app.state.settings
-    data = upload.file.read(settings.max_audio_bytes + 1)
-    if not data:
+    app_settings: AppSettings = request.app.state.settings
+    audio_bytes = audio_upload.file.read(app_settings.max_audio_bytes + 1)
+    if not audio_bytes:
         raise ApiError(400, "invalid_request", "Audio file is empty.")
-    if len(data) > settings.max_audio_bytes:
+    if len(audio_bytes) > app_settings.max_audio_bytes:
         raise ApiError(413, "request_too_large", "Audio file is too large.")
 
-    suffix = Path(upload.filename or "").suffix.lower() or ".mp3"
-    with tempfile.TemporaryDirectory(prefix="internet-use-stt-") as tmp:
-        path = Path(tmp) / f"upload{suffix}"
-        path.write_bytes(data)
-        outcome = stt.transcribe_audio(
-            path,
+    file_suffix = Path(audio_upload.filename or "").suffix.lower() or ".mp3"
+    with tempfile.TemporaryDirectory(prefix="internet-use-stt-") as temp_directory:
+        upload_path = Path(temp_directory) / f"upload{file_suffix}"
+        upload_path.write_bytes(audio_bytes)
+        transcription = stt.transcribe_audio(
+            upload_path,
             timeout_s=timeout_s,
             language_hint=language or None,
         )
 
-    if isinstance(outcome, stt.TranscriptionSuccess):
-        return TranscriptionResponse(text=outcome.text)
-    if outcome.error_code == "stt_empty_transcript":
+    if isinstance(transcription, stt.TranscriptionSuccess):
+        return TranscriptionResponse(text=transcription.text)
+    if transcription.error_code == "stt_empty_transcript":
         return TranscriptionResponse(text="")
-    if outcome.error_code == "stt_not_configured":
-        raise ApiError(503, "stt_not_configured", outcome.message)
-    code = (
+    if transcription.error_code == "stt_not_configured":
+        raise ApiError(503, "stt_not_configured", transcription.message)
+    error_code = (
         "upstream_stt_failed"
-        if outcome.error_code == "stt_request_failed"
+        if transcription.error_code == "stt_request_failed"
         else "upstream_stt_invalid_response"
     )
-    raise ApiError(502, code, outcome.message)
+    raise ApiError(502, error_code, transcription.message)
 
 
-def _submit(request: Request, payload: ExtractRequest) -> ExtractResponse:
+def _submit(request: Request, extract_request: ExtractRequest) -> ExtractResponse:
     request_queue: RequestQueue = request.app.state.request_queue
     try:
-        return request_queue.submit(_request_id(request), payload)
-    except QueueFullError as exc:
-        raise ApiError(503, "queue_full", "The request queue is full.") from exc
-    except QueueExpiredError as exc:
-        message = "The request timed out while waiting."
-        raise ApiError(504, "queue_timeout", message) from exc
-    except QueueStoppedError as exc:
-        message = "The service is shutting down."
-        raise ApiError(503, "service_unavailable", message) from exc
-    except PipelineError as exc:
-        raise ApiError(exc.status_code, exc.code, exc.message) from exc
-    except TraceError as exc:
-        message = "Trace storage is unavailable."
-        raise ApiError(503, "trace_unavailable", message) from exc
-    except Exception as exc:
+        return request_queue.submit(_request_id(request), extract_request)
+    except QueueFullError as error:
+        raise ApiError(503, "queue_full", "The request queue is full.") from error
+    except QueueExpiredError as error:
+        error_message = "The request timed out while waiting."
+        raise ApiError(504, "queue_timeout", error_message) from error
+    except RequestDeadlineError as error:
+        raise ApiError(
+            504, "request_timeout", "The request exceeded its time budget."
+        ) from error
+    except QueueStoppedError as error:
+        error_message = "The service is shutting down."
+        raise ApiError(503, "service_unavailable", error_message) from error
+    except PipelineError as error:
+        raise ApiError(error.status_code, error.code, error.message) from error
+    except TraceError as error:
+        error_message = "Trace storage is unavailable."
+        raise ApiError(503, "trace_unavailable", error_message) from error
+    except Exception as error:
         logger.exception("pipeline request failed")
-        raise ApiError(500, "internal_error", "The request failed.") from exc
+        raise ApiError(500, "internal_error", "The request failed.") from error
 
 
 def _chat_completion(
-    result: ExtractResponse, *, model: str | None
+    extract_response: ExtractResponse, *, model: str | None
 ) -> ChatCompletionResponse:
     """Wrap an extraction in the OpenAI envelope."""
     return ChatCompletionResponse(
-        id=f"chatcmpl-{result.request_id.replace('-', '')}",
+        id=f"chatcmpl-{extract_response.request_id.replace('-', '')}",
         created=int(time.time()),
         model=model or DEFAULT_CHAT_MODEL,
         choices=[
             ChatCompletionChoice(
-                message=ChatCompletionMessage(content=_rendered_markdown(result))
+                message=ChatCompletionMessage(content=_rendered_markdown(extract_response))
             )
         ],
     )
 
 
-def _rendered_markdown(result: ExtractResponse) -> str:
+def _rendered_markdown(extract_response: ExtractResponse) -> str:
     """The page Markdown as one document, in fetch order, untruncated."""
-    return "\n\n".join(page.markdown for page in result.pages if page.markdown)
+    return "\n\n".join(
+        extracted_page.markdown
+        for extracted_page in extract_response.pages
+        if extracted_page.markdown
+    )
 
 
-def _extract_request_from_chat(payload: ChatCompletionRequest) -> ExtractRequest:
+def _extract_request_from_chat(chat_request: ChatCompletionRequest) -> ExtractRequest:
     """Treat a chat message as a URL when it looks like one, else a query.
 
     The per-request overrides are only passed when the caller set them, so the
     defaults stay owned by ExtractRequest.
     """
-    text = _chat_text(payload)
-    overrides = {
-        name: value
-        for name in ("max_results", "max_pages")
-        if (value := getattr(payload, name)) is not None
-    }
-    if is_valid_http_url(text):
-        return ExtractRequest(url=text, **overrides)
-    return ExtractRequest(query=text, **overrides)
+    message_text = _chat_text(chat_request)
+    field_name = "url" if is_valid_http_url(message_text) else "query"
+    request_fields: dict[str, Any] = {field_name: message_text}
+    if chat_request.max_results is not None:
+        request_fields["max_results"] = chat_request.max_results
+    if chat_request.max_pages is not None:
+        request_fields["max_pages"] = chat_request.max_pages
+    return ExtractRequest(**request_fields)
 
 
-def _chat_text(payload: ChatCompletionRequest) -> str:
-    for role in ("user", None):
-        for message in reversed(payload.messages):
-            if role is not None and message.role != role:
-                continue
-            content = _message_text(message)
-            if content:
-                return content
-    required = "A message with text content is required."
-    raise ApiError(400, "invalid_request", required)
+def _chat_text(chat_request: ChatCompletionRequest) -> str:
+    """The newest user message that has text, else the newest message of any role."""
+    message_texts = [
+        (message.role, _message_text(message))
+        for message in reversed(chat_request.messages)
+    ]
+    for prefer_user_role in (True, False):
+        for role, message_text in message_texts:
+            if message_text and (not prefer_user_role or role == "user"):
+                return message_text
+    raise ApiError(
+        400, "invalid_request", "A message with text content is required."
+    )
 
 
-def _message_text(message: ChatMessage) -> str:
-    content = message.content
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
+def _message_text(chat_message: ChatMessage) -> str:
+    raw_content = chat_message.content
+    if isinstance(raw_content, str):
+        return raw_content.strip()
+    if isinstance(raw_content, list):
         return "\n".join(
             part.text.strip()
-            for part in content
+            for part in raw_content
             if part.type == "text" and part.text and part.text.strip()
         ).strip()
     return ""
 
 
 def _request_id(request: Request) -> UUID:
-    value = getattr(request.state, "request_id", None)
-    return value if isinstance(value, UUID) else uuid4()
+    state_request_id = getattr(request.state, "request_id", None)
+    return state_request_id if isinstance(state_request_id, UUID) else uuid4()
 
 
 async def _record(
-    request_id: UUID, event_type: str, details: Mapping[str, object]
+    request_id: UUID, event_type: str, trace_details: Mapping[str, object]
 ) -> JSONResponse | None:
     """Write one trace event, or return the 503 to send when tracing is down."""
     try:
-        await run_in_threadpool(write_event, event_type, request_id, details)
+        await run_in_threadpool(write_event, event_type, request_id, trace_details)
     except TraceError:
         return _trace_unavailable(request_id)
     return None
 
 
-def _body_too_large(length_header: str | None, limit: int) -> bool:
-    if length_header is None:
+def _body_too_large(content_length_header: str | None, limit_bytes: int) -> bool:
+    """A missing length means streaming; an unreadable one is treated as oversized."""
+    if content_length_header is None:
         return False
     try:
-        return int(length_header) > limit
+        return int(content_length_header) > limit_bytes
     except ValueError:
-        return False
+        logger.debug("unreadable content-length=%r", content_length_header)
+        return True
 
 
 def _trace_unavailable(request_id: UUID) -> JSONResponse:
@@ -492,16 +527,16 @@ def _error_type(status_code: int) -> str:
 
 
 def _error_response(
-    status_code: int, request_id: UUID, code: str, message: str
+    status_code: int, request_id: UUID, error_code: str, error_message: str
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={
             "request_id": str(request_id),
             "error": {
-                "message": message,
+                "message": error_message,
                 "type": _error_type(status_code),
-                "code": code,
+                "code": error_code,
             },
         },
         headers={"X-Request-ID": str(request_id)},

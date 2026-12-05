@@ -1,6 +1,6 @@
 import pytest
 
-from app.linkfilter import classify_link, is_low_value_url
+from app.linkfilter import classify_link, low_value_result_reason
 
 PAGE = "https://example.com/posts/kafka-retention"
 
@@ -40,7 +40,7 @@ PAGE = "https://example.com/posts/kafka-retention"
     ],
 )
 def test_low_value_search_urls(url: str) -> None:
-    assert is_low_value_url(url)
+    assert low_value_result_reason(url) == "low_value_url"
 
 
 @pytest.mark.parametrize(
@@ -60,7 +60,52 @@ def test_low_value_search_urls(url: str) -> None:
     ],
 )
 def test_useful_search_urls_are_kept(url: str) -> None:
-    assert not is_low_value_url(url)
+    assert low_value_result_reason(url) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "title", "snippet"),
+    [
+        ("https://example.org/auth/start", "Sign in - Example", ""),
+        ("https://another.example/login-page", "Log in | Example", ""),
+        ("https://site.test/continue", "Continue", "Please sign in to continue"),
+    ],
+)
+def test_low_value_search_results_use_generic_metadata_cues(
+    url: str, title: str, snippet: str
+) -> None:
+    assert low_value_result_reason(url, title, snippet) == "auth_or_account_page"
+
+
+def test_non_auth_content_result_is_not_filtered() -> None:
+    assert (
+        low_value_result_reason("https://example.org/article", "A useful article")
+        is None
+    )
+
+
+def test_unrelated_search_result_is_filtered_without_site_rules() -> None:
+    assert (
+        low_value_result_reason(
+            "https://example.org/youtube",
+            "YouTube",
+            "Watch and share videos",
+            "McCandlish FLOPs compute disclosure",
+        )
+        == "query_term_mismatch"
+    )
+
+
+def test_query_term_match_is_kept_for_llm_ranking() -> None:
+    assert (
+        low_value_result_reason(
+            "https://example.org/article",
+            "Compute disclosure explained",
+            "A report about FLOPs",
+            "FLOPs compute disclosure",
+        )
+        is None
+    )
 
 
 def test_useful_link_is_kept_and_recorded() -> None:

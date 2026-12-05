@@ -1,9 +1,7 @@
-"""Small string normalisations shared by the extraction stages.
+"""String normalisations shared by the extraction stages.
 
-The stages all deal with untrusted, loosely typed payloads (search JSON,
-platform JSON, yt-dlp metadata), so they need the same three operations:
-treat anything that is not a string as empty, collapse whitespace, and clip to
-a budget. Keeping them here avoids six slightly different private copies.
+The stages all deal with loosely typed payloads (search JSON, platform JSON,
+yt-dlp metadata), so they need the same three operations.
 """
 
 from collections.abc import Iterable

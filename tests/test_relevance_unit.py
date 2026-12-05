@@ -66,10 +66,10 @@ def payload(captured: list[dict[str, Any]], index: int = 0) -> dict[str, Any]:
     return cast(dict[str, Any], captured[index]["json"])
 
 
-def test_requests_structured_url_list(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_requests_structured_number_list(monkeypatch: pytest.MonkeyPatch) -> None:
     captured = patch_post(
         monkeypatch,
-        chat_response('{"keep": ["https://a.com/1", "https://b.com/2"]}'),
+        chat_response('{"keep": [1, 2]}'),
     )
 
     select_relevant_hits(
@@ -87,8 +87,8 @@ def test_requests_structured_url_list(monkeypatch: pytest.MonkeyPatch) -> None:
     assert schema["strict"] is True
     keep_schema = schema["schema"]["properties"]["keep"]
     assert keep_schema["type"] == "array"
-    assert keep_schema["items"] == {"type": "string"}
-    assert keep_schema["description"] == "Exact URLs of the relevant results."
+    assert keep_schema["items"]["type"] == "integer"
+    assert keep_schema["description"] == "Numbers of relevant results."
     assert schema["schema"]["required"] == ["keep"]
     assert [message["role"] for message in body["messages"]] == [
         "system",
@@ -100,7 +100,7 @@ def test_prompt_numbers_results_and_includes_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured = patch_post(
-        monkeypatch, chat_response('{"keep": ["https://a.com/1"]}')
+        monkeypatch, chat_response('{"keep": [1]}')
     )
 
     select_relevant_hits(
@@ -113,16 +113,16 @@ def test_prompt_numbers_results_and_includes_query(
 
     prompt = payload(captured)["messages"][1]["content"]
     assert prompt.startswith("Query: kafka")
-    assert "1. title: A" in prompt
-    assert "https://a.com/1" in prompt
+    assert "1. A" in prompt
+    assert "https://a.com/1" not in prompt
     assert "snippet one" in prompt
-    assert "2. title: B" in prompt
+    assert "2. B" in prompt
 
 
 def test_returns_the_candidate_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_post(
         monkeypatch,
-        chat_response('{"keep": ["https://a.com/1", "https://c.com/3"]}'),
+        chat_response('{"keep": [1, 3]}'),
     )
 
     outcome = select_relevant_hits(
@@ -139,10 +139,10 @@ def test_returns_the_candidate_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_url_matching_ignores_case_and_trailing_slash(
+def test_number_matching_maps_to_candidate_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    patch_post(monkeypatch, chat_response('{"keep": ["https://A.com/1/"]}'))
+    patch_post(monkeypatch, chat_response('{"keep": [1]}'))
 
     outcome = select_relevant_hits(
         "q", [hit("https://a.com/1"), hit("https://b.com/2")]
@@ -151,10 +151,10 @@ def test_url_matching_ignores_case_and_trailing_slash(
     assert outcome == RelevanceSelection(frozenset({"https://a.com/1"}))
 
 
-def test_url_matching_tolerates_trailing_punctuation(
+def test_number_matching_selects_second_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    patch_post(monkeypatch, chat_response('{"keep": ["https://b.com/2."]}'))
+    patch_post(monkeypatch, chat_response('{"keep": [2]}'))
 
     outcome = select_relevant_hits(
         "q", [hit("https://a.com/1"), hit("https://b.com/2")]
@@ -163,12 +163,12 @@ def test_url_matching_tolerates_trailing_punctuation(
     assert outcome == RelevanceSelection(frozenset({"https://b.com/2"}))
 
 
-def test_unknown_urls_in_the_reply_are_ignored(
+def test_unknown_numbers_in_the_reply_are_ignored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     patch_post(
         monkeypatch,
-        chat_response('{"keep": ["https://a.com/1", "https://invented.com/x"]}'),
+        chat_response('{"keep": [1, 99]}'),
     )
 
     outcome = select_relevant_hits(
@@ -178,10 +178,10 @@ def test_unknown_urls_in_the_reply_are_ignored(
     assert outcome == RelevanceSelection(frozenset({"https://a.com/1"}))
 
 
-def test_reply_with_no_matching_url_fails_open(
+def test_reply_with_no_matching_number_fails_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    patch_post(monkeypatch, chat_response('{"keep": ["https://invented.com/x"]}'))
+    patch_post(monkeypatch, chat_response('{"keep": [99]}'))
 
     outcome = select_relevant_hits("q", [hit("https://a.com/1")])
 
@@ -201,7 +201,7 @@ def test_empty_keep_list_fails_open(
 
 
 def test_fenced_json_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_post(monkeypatch, chat_response('```json\n{"keep": ["https://b.com/2"]}\n```'))
+    patch_post(monkeypatch, chat_response('```json\n{"keep": [2]}\n```'))
 
     outcome = select_relevant_hits(
         "q", [hit("https://a.com/1"), hit("https://b.com/2")]
@@ -210,8 +210,8 @@ def test_fenced_json_is_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
     assert outcome == RelevanceSelection(frozenset({"https://b.com/2"}))
 
 
-def test_non_string_entries_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_post(monkeypatch, chat_response('{"keep": [1]}'))
+def test_non_number_entries_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_post(monkeypatch, chat_response('{"keep": ["1"]}'))
 
     outcome = select_relevant_hits("q", [hit("https://a.com/1")])
 
@@ -272,7 +272,7 @@ def test_empty_reply_is_retried_without_max_tokens(
     captured = patch_post(
         monkeypatch,
         chat_response(""),
-        chat_response('{"keep": ["https://a.com/1"]}'),
+        chat_response('{"keep": [1]}'),
     )
 
     outcome = select_relevant_hits(
@@ -336,7 +336,7 @@ def test_missing_api_key_skips_the_request(
 
 def test_timeout_is_passed_to_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
     captured = patch_post(
-        monkeypatch, chat_response('{"keep": ["https://a.com/1"]}')
+        monkeypatch, chat_response('{"keep": [1]}')
     )
 
     select_relevant_hits("q", [hit("https://a.com/1")], timeout_s=2.5)

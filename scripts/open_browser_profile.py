@@ -1,7 +1,5 @@
 """Open the service's persistent Patchright profile for manual sign-in."""
 
-from __future__ import annotations
-
 import os
 import time
 from pathlib import Path
@@ -10,14 +8,14 @@ from patchright.sync_api import Error, sync_playwright
 
 
 def main() -> None:
-    profile_dir = Path(os.environ.get("BROWSER_PROFILE_DIR", "data/browser-profile"))
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    profile_dir.chmod(0o700)
+    profile_directory = Path(os.environ.get("BROWSER_PROFILE_DIR", "data/browser-profile"))
+    profile_directory.mkdir(parents=True, exist_ok=True)
+    profile_directory.chmod(0o700)
 
-    with sync_playwright() as playwright:
+    with sync_playwright() as playwright_driver:
         try:
-            context = playwright.chromium.launch_persistent_context(
-                user_data_dir=str(profile_dir.resolve()),
+            browser_context = playwright_driver.chromium.launch_persistent_context(
+                user_data_dir=str(profile_directory.resolve()),
                 channel="chrome",
                 headless=False,
             )
@@ -27,12 +25,13 @@ def main() -> None:
                 "process using this profile, then try again."
             ) from exc
 
-        print(f"Opened the internet-use browser profile at {profile_dir.resolve()}.")
+        print(f"Opened the internet-use browser profile at {profile_directory.resolve()}.")
         print("Sign in to the sites you need, then close all browser windows or press Ctrl+C.")
         try:
             while True:
                 try:
-                    if not any(not page.is_closed() for page in context.pages):
+                    open_pages = browser_context.pages
+                    if not any(not open_page.is_closed() for open_page in open_pages):
                         break
                 except Error:
                     break
@@ -41,8 +40,9 @@ def main() -> None:
             pass
         finally:
             try:
-                context.close()
+                browser_context.close()
             except Error:
+                # The windows were already closed by hand, which is the point.
                 pass
 
 

@@ -16,53 +16,53 @@ class SearchHit(TypedDict):
 
 
 def parse_search_response(search_response: Mapping[str, Any]) -> list[SearchHit]:
-    results = search_response.get("results", [])
-    if not isinstance(results, list):
+    raw_results = search_response.get("results", [])
+    if not isinstance(raw_results, list):
         raise ValueError("search response 'results' must be a list")
 
-    hits: list[SearchHit] = []
-    seen: set[str] = set()
+    search_hits: list[SearchHit] = []
+    seen_keys: set[str] = set()
 
-    for item in results:
-        if not isinstance(item, Mapping):
+    for raw_result in raw_results:
+        if not isinstance(raw_result, Mapping):
             continue
 
-        title = strip_text(item.get("title"))
-        url = strip_text(item.get("url"))
-        parsed = parse_http_url(url)
-        if not title or parsed is None or not parsed.hostname:
+        result_title = strip_text(raw_result.get("title"))
+        result_url = strip_text(raw_result.get("url"))
+        parsed_url = parse_http_url(result_url)
+        if not result_title or parsed_url is None or not parsed_url.hostname:
             continue
 
-        key = canonical_url(parsed)
-        if key in seen:
+        canonical_key = canonical_url(parsed_url)
+        if canonical_key in seen_keys:
             continue
-        seen.add(key)
+        seen_keys.add(canonical_key)
 
-        published = strip_text(item.get("publishedDate")) or strip_text(
-            item.get("pubdate")
+        published = strip_text(raw_result.get("publishedDate")) or strip_text(
+            raw_result.get("pubdate")
         )
-        hits.append(
+        search_hits.append(
             {
-                "title": title,
-                "url": url,
-                "snippet": strip_text(item.get("content")),
-                "engines": _engines(item),
-                "category": strip_text(item.get("category")),
-                "score": _float(item.get("score")),
+                "title": result_title,
+                "url": result_url,
+                "snippet": strip_text(raw_result.get("content")),
+                "engines": _engines(raw_result),
+                "category": strip_text(raw_result.get("category")),
+                "score": _float(raw_result.get("score")),
                 "published": published or None,
             }
         )
 
-    return hits
+    return search_hits
 
 
-def _float(value: object) -> float:
-    return float(value) if isinstance(value, (int, float)) else 0.0
+def _float(numeric_value: object) -> float:
+    return float(numeric_value) if isinstance(numeric_value, (int, float)) else 0.0
 
 
-def _engines(item: Mapping[str, Any]) -> list[str]:
-    engines = item.get("engines")
+def _engines(raw_result: Mapping[str, Any]) -> list[str]:
+    engines = raw_result.get("engines")
     if isinstance(engines, list):
-        return [e for e in engines if isinstance(e, str)]
-    engine = item.get("engine")
+        return [engine_name for engine_name in engines if isinstance(engine_name, str)]
+    engine = raw_result.get("engine")
     return [engine] if isinstance(engine, str) else []

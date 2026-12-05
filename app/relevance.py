@@ -8,14 +8,16 @@ from typing import Any, Literal
 
 import httpx
 
+from app.net import shared_client
 from app.parser import SearchHit
 from app.text import one_line
 from app.timing import elapsed_ms
-from app.urls import url_key
 
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_MODEL = "gpt-4o-mini"
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
+LLM_MODEL = os.getenv("LLM_MODEL", DEFAULT_MODEL)
 DEFAULT_TIMEOUT_S = 10.0
 MAX_SNIPPET_CHARS = 400
 MAX_TOKENS = 1500
@@ -32,13 +34,8 @@ RelevanceErrorCode = Literal[
 ]
 
 SYSTEM_PROMPT = (
-    "You filter web search results for relevance. You receive a query and a "
-    "numbered list of results, each with a title, URL, and snippet. Return the "
-    "exact URLs of the results that are plausibly relevant to the query, copied "
-    "verbatim from the list. Leave out ads, spam, login or paywall pages, "
-    "aggregator listings, unrelated topics, and results whose title and snippet "
-    "do not match the query. Never invent URLs. If no result is relevant, "
-    "return an empty list."
+    "Choose the numbered search results that could help answer the query. "
+    "Return only their numbers. Do not guess."
 )
 
 RELEVANCE_SCHEMA: dict[str, Any] = {
@@ -49,8 +46,12 @@ RELEVANCE_SCHEMA: dict[str, Any] = {
         "properties": {
             "keep": {
                 "type": "array",
-                "items": {"type": "string"},
-                "description": "Exact URLs of the relevant results.",
+                "items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_CANDIDATES,
+                },
+                "description": "Numbers of relevant results.",
             }
         },
         "required": ["keep"],
@@ -59,8 +60,6 @@ RELEVANCE_SCHEMA: dict[str, Any] = {
 }
 
 logger = logging.getLogger(__name__)
-
-_client: httpx.Client | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,11 +86,11 @@ def select_relevant_hits(
     *,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> RelevanceOutcome:
-    text = query.strip()
-    candidates = list(hits)[:MAX_CANDIDATES]
-    if not text:
+    query_text = query.strip()
+    candidate_hits = list(hits)[:MAX_CANDIDATES]
+    if not query_text:
         raise ValueError("query must not be empty")
-    if not candidates:
+    if not candidate_hits:
         raise ValueError("hits must not be empty")
     if timeout_s <= 0:
         raise ValueError("timeout_s must be > 0")
@@ -99,16 +98,16 @@ def select_relevant_hits(
         logger.warning("relevance filter enabled without LLM_API_KEY")
         return RelevanceFailure("llm_not_configured")
 
-    started = time.monotonic()
+    started_at = time.monotonic()
     try:
-        content = _post_chat(text, candidates, timeout_s=timeout_s)
-        keep = _match_urls(content, candidates)
+        reply_content = _post_chat(query_text, candidate_hits, timeout_s=timeout_s)
+        kept_urls = _match_urls(reply_content, candidate_hits)
     except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        if status in STRUCTURED_OUTPUT_REJECTIONS:
-            logger.warning("structured output rejected status=%s", status)
+        status_code = exc.response.status_code
+        if status_code in STRUCTURED_OUTPUT_REJECTIONS:
+            logger.warning("structured output rejected status=%s", status_code)
             return RelevanceFailure("llm_structured_output_unsupported")
-        logger.warning("relevance request failed status=%s", status)
+        logger.warning("relevance request failed status=%s", status_code)
         return RelevanceFailure("llm_request_failed")
     except httpx.HTTPError as exc:
         logger.warning("relevance request error=%s", type(exc).__name__)
@@ -117,33 +116,32 @@ def select_relevant_hits(
         logger.warning("relevance response invalid reason=%s", exc)
         return RelevanceFailure("llm_invalid_response")
 
-    if not keep:
-        # A model that ignores the strict schema answers with an empty list.
-        # Treat that like any other filter failure: keep every hit.
+    if not kept_urls:
+        # An empty selection is treated as a filter failure: keep every hit.
         logger.warning(
             "relevance selection was empty candidate_count=%d, failing open",
-            len(candidates),
+            len(candidate_hits),
         )
         return RelevanceFailure("llm_empty_selection")
 
     logger.info(
         "relevance candidate_count=%d kept=%d dropped=%d duration_ms=%d",
-        len(candidates),
-        len(keep),
-        len(candidates) - len(keep),
-        elapsed_ms(started),
+        len(candidate_hits),
+        len(kept_urls),
+        len(candidate_hits) - len(kept_urls),
+        elapsed_ms(started_at),
     )
-    return RelevanceSelection(frozenset(keep))
+    return RelevanceSelection(frozenset(kept_urls))
 
 
 def _post_chat(
-    query: str, hits: Sequence[SearchHit], *, timeout_s: float
+    query_text: str, candidate_hits: Sequence[SearchHit], *, timeout_s: float
 ) -> str:
-    body: dict[str, Any] = {
+    request_body: dict[str, Any] = {
         "model": LLM_MODEL,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _user_prompt(query, hits)},
+            {"role": "user", "content": _user_prompt(query_text, candidate_hits)},
         ],
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
@@ -152,41 +150,45 @@ def _post_chat(
             "json_schema": RELEVANCE_SCHEMA,
         },
     }
-    data = _json_body(_post(body, timeout_s))
-    content = _message_content(data)
-    if content.strip():
-        return content
+    reply_payload = _json_body(_post(request_body, timeout_s))
+    reply_content = _message_content(reply_payload)
+    if reply_content.strip():
+        return reply_content
 
     # Reasoning models can spend the whole budget thinking before answering.
     logger.warning("empty relevance reply, retrying without max_tokens")
-    retry = {key: value for key, value in body.items() if key != "max_tokens"}
-    data = _json_body(_post(retry, timeout_s))
-    content = _message_content(data)
-    if not content.strip():
+    retry_body = {
+        field_name: field_value
+        for field_name, field_value in request_body.items()
+        if field_name != "max_tokens"
+    }
+    reply_payload = _json_body(_post(retry_body, timeout_s))
+    reply_content = _message_content(reply_payload)
+    if not reply_content.strip():
         raise ValueError("message content was empty")
-    return content
+    return reply_content
 
 
-def _post(body: dict[str, Any], timeout_s: float) -> httpx.Response:
-    response = _get_client().post(
+def _post(request_body: dict[str, Any], timeout_s: float) -> httpx.Response:
+    http_response = _get_client().post(
         f"{LLM_BASE_URL}/chat/completions",
         headers={"Authorization": f"Bearer {LLM_API_KEY}"},
-        json=body,
+        json=request_body,
         timeout=timeout_s,
     )
-    response.raise_for_status()
-    return response
+    http_response.raise_for_status()
+    return http_response
 
 
-def _json_body(response: httpx.Response) -> Mapping[str, Any]:
-    data = response.json()
-    if not isinstance(data, Mapping):
+def _json_body(http_response: httpx.Response) -> Mapping[str, Any]:
+    reply_payload = http_response.json()
+    if not isinstance(reply_payload, Mapping):
         raise ValueError("response was not a JSON object")
-    return data
+    return reply_payload
 
 
-def _message_content(data: Mapping[str, Any]) -> str:
-    choices = data.get("choices")
+def _message_content(reply_payload: Mapping[str, Any]) -> str:
+    choices = reply_payload.get("choices")
     if not isinstance(choices, list) or not choices:
         raise ValueError("response had no choices")
     choice = choices[0]
@@ -195,69 +197,57 @@ def _message_content(data: Mapping[str, Any]) -> str:
     message = choice.get("message")
     if not isinstance(message, Mapping):
         raise ValueError("choice had no message")
-    content = message.get("content")
-    return content if isinstance(content, str) else ""
+    message_content = message.get("content")
+    return message_content if isinstance(message_content, str) else ""
 
 
-def _match_urls(content: str, candidates: Sequence[SearchHit]) -> set[str]:
-    payload = _json_object(content)
-    values = payload.get("keep")
-    if not isinstance(values, list):
+def _match_urls(reply_content: str, candidate_hits: Sequence[SearchHit]) -> set[str]:
+    parsed_reply = _json_object(reply_content)
+    result_numbers = parsed_reply.get("keep")
+    if not isinstance(result_numbers, list):
         raise ValueError("response had no keep list")
 
-    by_key: dict[str, str] = {}
-    for hit in candidates:
-        key = url_key(hit["url"])
-        if key is not None:
-            by_key.setdefault(key, hit["url"])
-
-    keep: set[str] = set()
-    for value in values:
-        if not isinstance(value, str):
-            raise ValueError("keep entries must be URLs")
-        key = url_key(value)
-        matched = None if key is None else by_key.get(key)
-        if matched is not None:
-            keep.add(matched)
-    if values and not keep:
-        raise ValueError("no returned URL matched a candidate")
-    return keep
+    kept_urls: set[str] = set()
+    for result_number in result_numbers:
+        if isinstance(result_number, bool) or not isinstance(result_number, int):
+            raise ValueError("keep entries must be result numbers")
+        if 1 <= result_number <= len(candidate_hits):
+            kept_urls.add(candidate_hits[result_number - 1]["url"])
+    if result_numbers and not kept_urls:
+        raise ValueError("no returned number matched a candidate")
+    return kept_urls
 
 
-def _json_object(content: str) -> dict[str, Any]:
-    text = content.strip()
-    if text.startswith("```"):
-        text = text.strip("`").strip()
-        if text[:4].lower() == "json":
-            text = text[4:]
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
+def _json_object(reply_content: str) -> dict[str, Any]:
+    candidate_text = reply_content.strip()
+    if candidate_text.startswith("```"):
+        candidate_text = candidate_text.strip("`").strip()
+        if candidate_text[:4].lower() == "json":
+            candidate_text = candidate_text[4:]
+    start_index = candidate_text.find("{")
+    end_index = candidate_text.rfind("}")
+    if start_index == -1 or end_index <= start_index:
         raise ValueError("response contained no JSON object")
-    payload = json.loads(text[start : end + 1])
-    if not isinstance(payload, dict):
+    parsed_reply = json.loads(candidate_text[start_index : end_index + 1])
+    if not isinstance(parsed_reply, dict):
         raise ValueError("response JSON was not an object")
-    return payload
+    return parsed_reply
 
 
-def _user_prompt(query: str, hits: Sequence[SearchHit]) -> str:
-    lines = [f"Query: {query}", "", "Results:"]
-    for index, hit in enumerate(hits, start=1):
-        lines.append(f"{index}. title: {_clip(hit['title'])}")
-        lines.append(f"   url: {hit['url']}")
-        snippet = _clip(hit["snippet"])
-        if snippet:
-            lines.append(f"   snippet: {snippet}")
-    return "\n".join(lines)
+def _user_prompt(query_text: str, candidate_hits: Sequence[SearchHit]) -> str:
+    prompt_lines = [f"Query: {query_text}", "", "Results:"]
+    for index, candidate_hit in enumerate(candidate_hits, start=1):
+        prompt_lines.append(f"{index}. {_clip(candidate_hit['title'])}")
+        snippet_text = _clip(candidate_hit["snippet"])
+        if snippet_text:
+            prompt_lines.append(f"   snippet: {snippet_text}")
+    return "\n".join(prompt_lines)
 
 
-def _clip(text: str) -> str:
-    return one_line(text)[:MAX_SNIPPET_CHARS]
+def _clip(snippet_text: str) -> str:
+    return one_line(snippet_text)[:MAX_SNIPPET_CHARS]
 
 
 def _get_client() -> httpx.Client:
-    global _client
-    if _client is None:
-        _client = httpx.Client(timeout=DEFAULT_TIMEOUT_S, follow_redirects=True)
-    return _client
+    return shared_client("relevance", timeout_s=DEFAULT_TIMEOUT_S)
 

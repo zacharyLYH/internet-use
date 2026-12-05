@@ -1,11 +1,11 @@
-"""Thin, deterministic link triage shared by search normalization and extraction.
+"""Deterministic link triage shared by search normalization and extraction.
 
-No model calls: these are cheap rules that decide whether a URL is obviously
-low value (login walls, tags, roots, ads, shorteners, file hosts) and what to do
-with an inline article link. Noisy links are unwrapped rather than deleted, so
-extracted prose stays intact.
+No model calls: cheap rules decide whether a URL is obviously low value and what
+to do with an inline article link. Noisy links are unwrapped rather than
+deleted, so extracted prose stays intact.
 """
 
+import re
 from typing import Literal
 from urllib.parse import SplitResult
 
@@ -110,16 +110,49 @@ NOISY_PATH_SEGMENTS = frozenset(
     sitemap wp-login.php wp-admin
     """.split()
 )
+AUTH_TITLE = re.compile(
+    r"^(?:sign[ -]?in|log[ -]?in|login|create account|register|verify your identity)(?:\b|\s*[-|:])",
+    re.IGNORECASE,
+)
+AUTH_SNIPPET = re.compile(
+    r"^(?:please )?(?:sign[ -]?in|log[ -]?in|login) to (?:continue|view|access)\b",
+    re.IGNORECASE,
+)
+QUERY_STOP_WORDS = frozenset(
+    "a an and are as at be by for from in into is it of on or the to was were with"
+    .split()
+)
 
 
-def is_low_value_url(url: str) -> bool:
-    """True when a search result is obviously not worth fetching."""
+def low_value_result_reason(
+    url: str, title: str = "", snippet: str = "", query: str = ""
+) -> str | None:
+    """Why a search result is obviously not worth fetching, or None to keep it."""
     parsed = parse_http_url(url)
-    return parsed is None or _is_noisy_target(parsed, page_key=None)
+    if parsed is None or _is_noisy_target(parsed, page_key=None):
+        return "low_value_url"
+    normalized_title = " ".join(title.lower().split()).strip(" -|:")
+    normalized_snippet = " ".join(snippet.split())
+    if AUTH_TITLE.match(normalized_title) or AUTH_SNIPPET.match(normalized_snippet):
+        return "auth_or_account_page"
+    query_keywords = _content_terms(query) - QUERY_STOP_WORDS
+    if len(query_keywords) > 1:
+        result_keywords = _content_terms(f"{title} {snippet}")
+        if not query_keywords.intersection(result_keywords):
+            return "query_term_mismatch"
+    return None
+
+
+def _content_terms(raw_text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"[a-z0-9]+", raw_text.lower())
+        if len(word) > 1 and (not word.isdigit() or len(word) > 2)
+    }
 
 
 def classify_link(
-    text: str, url: str, page_url: str, seen: set[str]
+    link_text: str, target_url: str, page_url: str, seen_urls: set[str]
 ) -> LinkVerdict:
     """Decide what to do with one inline link found in extracted content.
 
@@ -127,25 +160,29 @@ def classify_link(
     href, so the surrounding sentence still reads normally. Only links with no
     visible text are removed outright.
     """
-    if not " ".join(text.split()).strip():
+    if not " ".join(link_text.split()).strip():
         return "drop"
-    parsed = parse_lenient_url(url)
-    if parsed is None:
+    parsed_target = parse_lenient_url(target_url)
+    if parsed_target is None:
         return "unwrap"
-    key = canonical_url(parsed)
-    if key in seen or _is_noisy_target(parsed, page_key=url_key(page_url)):
+    target_key = canonical_url(parsed_target)
+    if target_key in seen_urls or _is_noisy_target(parsed_target, page_key=url_key(page_url)):
         return "unwrap"
-    seen.add(key)
+    seen_urls.add(target_key)
     return "keep"
 
 
-def _is_noisy_target(parsed: SplitResult, *, page_key: str | None) -> bool:
-    host = (parsed.hostname or "").lower()
-    if not host or host_matches(host, NOISY_HOSTS):
+def _is_noisy_target(parsed_target: SplitResult, *, page_key: str | None) -> bool:
+    hostname = (parsed_target.hostname or "").lower()
+    if not hostname or host_matches(hostname, NOISY_HOSTS):
         return True
-    if page_key is not None and canonical_url(parsed) == page_key:
+    if page_key is not None and canonical_url(parsed_target) == page_key:
         return True
-    segments = [segment for segment in parsed.path.lower().split("/") if segment]
-    if not segments:
+    path_segments = [
+        path_segment
+        for path_segment in parsed_target.path.lower().split("/")
+        if path_segment
+    ]
+    if not path_segments:
         return True
-    return any(segment in NOISY_PATH_SEGMENTS for segment in segments)
+    return any(path_segment in NOISY_PATH_SEGMENTS for path_segment in path_segments)

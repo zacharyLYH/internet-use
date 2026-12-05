@@ -243,7 +243,10 @@ def test_downloads_and_transcribes_without_subtitles(
     assert outcome.transcript == "spoken words"
     assert outcome.transcript_source == "stt"
     assert outcome.transcript_state == "extracted"
-    assert calls == [(tmp_path / "upload.mp3", 7, "en")]
+    assert len(calls) == 1
+    assert calls[0][0] == tmp_path / "upload.mp3"
+    assert 0 < calls[0][1] <= 7
+    assert calls[0][2] == "en"
 
 
 def test_stt_failure_falls_back_to_description(

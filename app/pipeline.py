@@ -8,9 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app import stt
 from app.cleaner import CleanFailure, CleanOutcome
+from app.envconfig import EnvOverride, read_overrides
 from app.fetcher import FetchOutcome, PageSnapshot, RenderState, WarningCode
 from app.httpfetch import HttpFailure, HttpOutcome, HttpSuccess
-from app.linkfilter import is_low_value_url
+from app.linkfilter import low_value_result_reason
 from app.media import (
     MediaFailure,
     MediaOutcome,
@@ -27,7 +28,7 @@ from app.relevance import (
 )
 from app.search import SearchError
 from app.tracer import TraceEvent, request_event, stage_event, trace_event
-from app.urls import is_valid_http_url
+from app.urls import is_valid_http_url, url_key
 
 ExtractionState = Literal["extracted", "empty", "failed"]
 RequestOutcome = Literal["completed", "completed_with_errors"]
@@ -36,9 +37,26 @@ PauseKind = Literal["page", "retry"]
 
 RETRYABLE_FETCH = frozenset({"network_error", "navigation_timeout"})
 
-# Below this, a page is treated as a caption rather than the content, so a
-# media-capable host still gets a transcription attempt.
+# Text shorter than this is treated as a caption, not the page content.
 THIN_TEXT_CHARS = 600
+
+_ENV_OVERRIDES: dict[str, EnvOverride] = {
+    "search_timeout_s": EnvOverride("SEARCH_TIMEOUT_S", float),
+    "fetch_timeout_s": EnvOverride("FETCH_TIMEOUT_S", float),
+    "search_retries": EnvOverride("SEARCH_RETRIES", int),
+    "fetch_retries": EnvOverride("FETCH_RETRIES", int),
+    "retry_backoff_s": EnvOverride("RETRY_BACKOFF_S", float),
+    "page_delay_min_s": EnvOverride("PAGE_DELAY_MIN_S", float),
+    "page_delay_max_s": EnvOverride("PAGE_DELAY_MAX_S", float),
+    "llm_filter_timeout_s": EnvOverride("LLM_FILTER_TIMEOUT_S", float),
+    "stt_timeout_s": EnvOverride("STT_TIMEOUT_S", float),
+    "media_timeout_s": EnvOverride("MEDIA_TIMEOUT_S", float),
+    "media_duration_max_s": EnvOverride("MAX_MEDIA_DURATION_S", int),
+    "http_timeout_s": EnvOverride("HTTP_TIMEOUT_S", float),
+    "http_text_enabled": EnvOverride("HTTP_TEXT_ENABLED", lambda raw: raw != "0"),
+    "domain_wait_s": EnvOverride("DOMAIN_WAIT_S", float),
+    "request_timeout_s": EnvOverride("REQUEST_TIMEOUT_S", float),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +77,8 @@ class OrchestratorConfig:
     media_duration_max_s: int = 1200
     http_timeout_s: float = 10.0
     http_text_enabled: bool = True
+    domain_wait_s: float = 10.0
+    request_timeout_s: float = 300.0
 
     def __post_init__(self) -> None:
         positive = {
@@ -68,6 +88,8 @@ class OrchestratorConfig:
             "stt_timeout_s": self.stt_timeout_s,
             "media_timeout_s": self.media_timeout_s,
             "http_timeout_s": self.http_timeout_s,
+            "domain_wait_s": self.domain_wait_s,
+            "request_timeout_s": self.request_timeout_s,
         }
         non_negative = {
             "search_retries": self.search_retries,
@@ -76,11 +98,11 @@ class OrchestratorConfig:
             "page_delay_min_s": self.page_delay_min_s,
             "page_delay_max_s": self.page_delay_max_s,
         }
-        for name, value in positive.items():
-            if value <= 0:
+        for name, configured_value in positive.items():
+            if configured_value <= 0:
                 raise ValueError(f"{name} must be > 0")
-        for name, value in non_negative.items():
-            if value < 0:
+        for name, configured_value in non_negative.items():
+            if configured_value < 0:
                 raise ValueError(f"{name} must be >= 0")
         if self.media_duration_max_s < 1:
             raise ValueError("media_duration_max_s must be >= 1")
@@ -89,23 +111,13 @@ class OrchestratorConfig:
 
     @classmethod
     def from_env(cls) -> Self:
-        return cls(
-            search_timeout_s=float(os.getenv("SEARCH_TIMEOUT_S", "10")),
-            fetch_timeout_s=float(os.getenv("FETCH_TIMEOUT_S", "30")),
-            search_retries=int(os.getenv("SEARCH_RETRIES", "2")),
-            fetch_retries=int(os.getenv("FETCH_RETRIES", "1")),
-            retry_backoff_s=float(os.getenv("RETRY_BACKOFF_S", "0.25")),
-            page_delay_min_s=float(os.getenv("PAGE_DELAY_MIN_S", "0.5")),
-            page_delay_max_s=float(os.getenv("PAGE_DELAY_MAX_S", "1.0")),
+        """Defaults live on the dataclass; the environment only overrides them."""
+        return replace(
+            cls(),
             llm_filter_enabled=is_configured(),
-            llm_filter_timeout_s=float(os.getenv("LLM_FILTER_TIMEOUT_S", "10")),
             stt_enabled=stt.is_configured(),
-            stt_timeout_s=float(os.getenv("STT_TIMEOUT_S", "300")),
             stt_language=stt.language() or "",
-            media_timeout_s=float(os.getenv("MEDIA_TIMEOUT_S", "120")),
-            media_duration_max_s=int(os.getenv("MAX_MEDIA_DURATION_S", "1200")),
-            http_timeout_s=float(os.getenv("HTTP_TIMEOUT_S", "10")),
-            http_text_enabled=os.getenv("HTTP_TEXT_ENABLED", "1") != "0",
+            **read_overrides(_ENV_OVERRIDES),
         )
 
 
@@ -261,27 +273,27 @@ def start_pipeline(
     request: ExtractRequest,
     config: OrchestratorConfig | None = None,
 ) -> Transition:
-    query = (request.query or "").strip()
-    url = (request.url or "").strip()
-    if bool(query) == bool(url):
+    query_text = (request.query or "").strip()
+    url_text = (request.url or "").strip()
+    if bool(query_text) == bool(url_text):
         raise PipelineError(
             "invalid_request",
             "Exactly one of query or url is required.",
             400,
         )
 
-    mode: Mode = "query" if query else "url"
-    details: dict[str, object] = {"mode": mode}
+    mode: Mode = "query" if query_text else "url"
+    trace_details: dict[str, object] = {"mode": mode}
     if mode == "query":
-        details["query"] = query[:500]
-        details["max_results"] = request.max_results
-        details["max_pages"] = request.max_pages
+        trace_details["query"] = query_text[:500]
+        trace_details["max_results"] = request.max_results
+        trace_details["max_pages"] = request.max_pages
     else:
-        details["url"] = url[:2000]
-    events = (request_event("started", **details),)
+        trace_details["url"] = url_text[:2000]
+    start_events = (request_event("started", **trace_details),)
     media_enabled = config is not None and config.stt_enabled
     http_text_enabled = config is not None and config.http_text_enabled
-    state = PipelineState(
+    initial_state = PipelineState(
         request_id=request_id,
         request=request,
         mode=mode,
@@ -290,25 +302,25 @@ def start_pipeline(
     )
 
     if mode == "query":
-        return Transition(state, SearchPage(page=1, attempt=1), events)
-    if not is_valid_http_url(url):
-        error = PipelineError(
+        return Transition(initial_state, SearchPage(page=1, attempt=1), start_events)
+    if not is_valid_http_url(url_text):
+        invalid_url_error = PipelineError(
             "invalid_request",
             "url must be an absolute http(s) URL without credentials.",
             400,
         )
-        return Transition(state, Fail(error), events)
-    return Transition(state, _next_action(state, url, 1), events)
+        return Transition(initial_state, Fail(invalid_url_error), start_events)
+    return Transition(initial_state, _next_action(initial_state, url_text, 1), start_events)
 
 
 def search_succeeded(
     state: PipelineState,
     action: SearchPage,
-    response: Mapping[str, Any],
+    search_response: Mapping[str, Any],
     config: OrchestratorConfig,
 ) -> Transition:
-    results = response.get("results")
-    result_count = len(results) if isinstance(results, list) else 0
+    raw_results = search_response.get("results")
+    result_count = len(raw_results) if isinstance(raw_results, list) else 0
     events = [
         stage_event(
             "search",
@@ -326,7 +338,7 @@ def search_succeeded(
     ]
 
     try:
-        parsed_hits = parse_search_response(response)
+        parsed_hits = parse_search_response(search_response)
     except ValueError:
         events.append(
             stage_event(
@@ -336,69 +348,92 @@ def search_succeeded(
                 error_code="normalization_failed",
             )
         )
-        error = PipelineError(
+        normalization_error = PipelineError(
             "normalization_failed", "Search response could not be normalized."
         )
-        return Transition(state, Fail(error), tuple(events))
+        return Transition(state, Fail(normalization_error), tuple(events))
 
-    usable = [hit for hit in parsed_hits if not is_low_value_url(hit["url"])]
-    hits, new_hits = _merge_hits(state, usable)
+    kept_hits: list[SearchHit] = []
+    rejected: list[dict[str, str]] = []
+    for candidate_hit in parsed_hits:
+        rejection_reason = low_value_result_reason(
+            candidate_hit["url"],
+            candidate_hit["title"],
+            candidate_hit["snippet"],
+            state.query_text,
+        )
+        if rejection_reason is None:
+            kept_hits.append(candidate_hit)
+        else:
+            rejected.append({"url": candidate_hit["url"], "reason": rejection_reason})
+    merged_hits, added_hits = _merge_hits(state, kept_hits)
     events.append(
         stage_event(
             "normalization",
             "completed",
             page=action.page,
-            selected_count=len(new_hits),
-            low_value_count=len(parsed_hits) - len(usable),
-            selected=_hit_details(new_hits),
+            selected_count=len(added_hits),
+            low_value_count=len(parsed_hits) - len(kept_hits),
+            rejected=rejected,
+            selected=_hit_details(added_hits),
         )
     )
     next_state = replace(
         state,
-        hits=tuple(hits),
-        seen_urls=state.seen_urls | {hit["url"] for hit in new_hits},
+        hits=tuple(merged_hits),
+        seen_urls=state.seen_urls
+        | {_dedupe_key(candidate_hit) for candidate_hit in added_hits},
         searched_pages=action.page,
     )
     return Transition(
         next_state,
-        _next_after_search(next_state, action, new_hits, config),
+        _next_after_search(
+            next_state, action, added_hits, config, search_had_results=bool(parsed_hits)
+        ),
         tuple(events),
     )
 
 
 def _merge_hits(
-    state: PipelineState, candidates: Sequence[SearchHit]
+    state: PipelineState, candidate_hits: Sequence[SearchHit]
 ) -> tuple[list[SearchHit], list[SearchHit]]:
     """Append unseen candidates up to max_results; return (all hits, new hits)."""
-    limit = state.request.max_results
-    hits = list(state.hits)
-    seen = set(state.seen_urls)
-    new_hits: list[SearchHit] = []
-    for hit in candidates:
-        if len(hits) >= limit:
+    result_limit = state.request.max_results
+    merged_hits = list(state.hits)
+    seen_keys = set(state.seen_urls)
+    added_hits: list[SearchHit] = []
+    for candidate_hit in candidate_hits:
+        if len(merged_hits) >= result_limit:
             break
-        if hit["url"] in seen:
+        dedupe_key = _dedupe_key(candidate_hit)
+        if dedupe_key in seen_keys:
             continue
-        seen.add(hit["url"])
-        hits.append(hit)
-        new_hits.append(hit)
-    return hits, new_hits
+        seen_keys.add(dedupe_key)
+        merged_hits.append(candidate_hit)
+        added_hits.append(candidate_hit)
+    return merged_hits, added_hits
+
+
+def _dedupe_key(candidate_hit: SearchHit) -> str:
+    """Canonical URL so the same page is not fetched twice across search pages."""
+    return url_key(candidate_hit["url"]) or candidate_hit["url"]
 
 
 def _next_after_search(
     state: PipelineState,
     action: SearchPage,
-    new_hits: Sequence[SearchHit],
+    added_hits: Sequence[SearchHit],
     config: OrchestratorConfig,
+    *,
+    search_had_results: bool,
 ) -> Action:
     """Page again for more results, filter what we have, or start fetching."""
-    if not new_hits:
-        return _next_fetch(state)
-    if (
-        len(state.hits) < state.request.max_results
-        and action.page < state.request.max_pages
-    ):
+    wanted_results = state.request.max_results
+    wants_more = len(state.hits) < wanted_results and action.page < state.request.max_pages
+    if wants_more and (added_hits or search_had_results):
         return Pause(SearchPage(page=action.page + 1, attempt=1), kind="page")
+    if not added_hits:
+        return _next_fetch(state)
     if config.llm_filter_enabled and len(state.hits) > 1:
         return FilterHits()
     return _next_fetch(state)
@@ -407,125 +442,125 @@ def _next_after_search(
 def search_failed(
     state: PipelineState,
     action: SearchPage,
-    error: SearchError,
+    search_error: SearchError,
     config: OrchestratorConfig,
 ) -> Transition:
-    events = [
+    stage_events = [
         stage_event(
             "search",
             "failed",
             page=action.page,
             attempt=action.attempt,
             error_code="search_failed",
-            retryable=error.retryable,
+            retryable=search_error.retryable,
         )
     ]
-    if error.retryable and action.attempt < config.search_retries + 1:
-        retry = trace_event(
+    if search_error.retryable and action.attempt < config.search_retries + 1:
+        retry_event = trace_event(
             "retry.scheduled",
             stage="search",
             page=action.page,
             attempt=action.attempt + 1,
         )
-        events.append(retry)
-        next_search = SearchPage(page=action.page, attempt=action.attempt + 1)
-        pause = Pause(next_search, kind="retry", attempt=action.attempt)
-        return Transition(state, pause, tuple(events))
-    failure = PipelineError("search_failed", "Search request failed.")
-    return Transition(state, Fail(failure), tuple(events))
+        stage_events.append(retry_event)
+        retry_action = SearchPage(page=action.page, attempt=action.attempt + 1)
+        pause_action = Pause(retry_action, kind="retry", attempt=action.attempt)
+        return Transition(state, pause_action, tuple(stage_events))
+    pipeline_error = PipelineError("search_failed", "Search request failed.")
+    return Transition(state, Fail(pipeline_error), tuple(stage_events))
 
 
 def fetch_finished(
     state: PipelineState,
     action: FetchPage,
-    outcome: FetchOutcome,
+    fetch_outcome: FetchOutcome,
     config: OrchestratorConfig,
 ) -> Transition:
-    if isinstance(outcome, PageSnapshot):
-        phase = "completed"
+    if isinstance(fetch_outcome, PageSnapshot):
+        stage_phase = "completed"
     else:
-        phase = "failed"
-    details = _fetch_details(outcome, action.ordinal, action.attempt)
-    events = [stage_event("fetch", phase, **details)]
+        stage_phase = "failed"
+    trace_details = _fetch_details(fetch_outcome, action.ordinal, action.attempt)
+    stage_events = [stage_event("fetch", stage_phase, **trace_details)]
 
-    if isinstance(outcome, PageSnapshot):
+    if isinstance(fetch_outcome, PageSnapshot):
         return Transition(
-            state, CleanPage(outcome, action.ordinal), tuple(events)
+            state, CleanPage(fetch_outcome, action.ordinal), tuple(stage_events)
         )
 
-    retryable = outcome.error_code in RETRYABLE_FETCH
-    if retryable and action.attempt < config.fetch_retries + 1:
-        retry = trace_event(
+    can_retry = fetch_outcome.error_code in RETRYABLE_FETCH
+    if can_retry and action.attempt < config.fetch_retries + 1:
+        retry_event = trace_event(
             "retry.scheduled",
             stage="fetch",
             ordinal=action.ordinal,
             attempt=action.attempt + 1,
         )
-        events.append(retry)
-        next_fetch = FetchPage(action.url, action.ordinal, action.attempt + 1)
-        pause = Pause(next_fetch, kind="retry", attempt=action.attempt)
-        return Transition(state, pause, tuple(events))
+        stage_events.append(retry_event)
+        retry_action = FetchPage(action.url, action.ordinal, action.attempt + 1)
+        pause_action = Pause(retry_action, kind="retry", attempt=action.attempt)
+        return Transition(state, pause_action, tuple(stage_events))
 
-    page = ExtractedPage(
-        requested_url=outcome.requested_url,
-        warnings=list(outcome.warnings),
+    extracted_page = ExtractedPage(
+        requested_url=fetch_outcome.requested_url,
+        warnings=list(fetch_outcome.warnings),
         extraction_state="failed",
-        error=PageError(code=outcome.error_code, message=outcome.message),
+        error=PageError(code=fetch_outcome.error_code, message=fetch_outcome.message),
     )
-    return _finish_page(state, page, tuple(events))
+    return _finish_page(state, extracted_page, tuple(stage_events))
 
 
 def clean_finished(
-    state: PipelineState, action: CleanPage, outcome: CleanOutcome
+    state: PipelineState, action: CleanPage, clean_outcome: CleanOutcome
 ) -> Transition:
-    snapshot = action.snapshot
-    if isinstance(outcome, CleanFailure):
-        event = stage_event(
+    page_snapshot = action.snapshot
+    if isinstance(clean_outcome, CleanFailure):
+        stage_event_record = stage_event(
             "extraction",
             "failed",
             ordinal=action.ordinal,
-            url=snapshot.final_url,
-            error_code=outcome.error_code,
+            url=page_snapshot.final_url,
+            error_code=clean_outcome.error_code,
         )
-        page = _page_from_snapshot(
-            snapshot,
+        extracted_page = _page_from_snapshot(
+            page_snapshot,
             extraction_state="failed",
-            error=PageError(code=outcome.error_code, message=outcome.message),
+            error=PageError(code=clean_outcome.error_code, message=clean_outcome.message),
         )
     else:
-        event = stage_event(
+        stage_event_record = stage_event(
             "extraction",
             "completed",
             ordinal=action.ordinal,
-            url=snapshot.final_url,
-            extraction_state=outcome.extraction_state,
-            source_html_bytes=outcome.source_html_bytes,
-            markdown_bytes=outcome.markdown_bytes,
+            url=page_snapshot.final_url,
+            extraction_state=clean_outcome.extraction_state,
+            source_html_bytes=clean_outcome.source_html_bytes,
+            markdown_bytes=clean_outcome.markdown_bytes,
         )
-        page = _page_from_snapshot(
-            snapshot,
-            extraction_state=outcome.extraction_state,
-            markdown=outcome.markdown_content,
+        extracted_page = _page_from_snapshot(
+            page_snapshot,
+            extraction_state=clean_outcome.extraction_state,
+            markdown=clean_outcome.markdown_content,
         )
 
-    return _finish_page(state, page, (event,))
+    return _finish_page(state, extracted_page, (stage_event_record,))
 
 
 def _page_from_snapshot(
-    snapshot: PageSnapshot,
+    page_snapshot: PageSnapshot,
     *,
     extraction_state: ExtractionState,
     markdown: str = "",
     error: PageError | None = None,
 ) -> ExtractedPage:
     return ExtractedPage(
-        requested_url=snapshot.requested_url,
-        final_url=snapshot.final_url,
-        title=snapshot.title,
-        status_code=snapshot.status_code,
-        content_type=snapshot.content_type,
-        render_state=snapshot.render_state,
-        warnings=list(snapshot.warnings),
+        requested_url=page_snapshot.requested_url,
+        final_url=page_snapshot.final_url,
+        title=page_snapshot.title,
+        status_code=page_snapshot.status_code,
+        content_type=page_snapshot.content_type,
+        render_state=page_snapshot.render_state,
+        warnings=list(page_snapshot.warnings),
         extraction_state=extraction_state,
         markdown=markdown,
         error=error,
@@ -533,184 +568,184 @@ def _page_from_snapshot(
 
 
 def media_finished(
-    state: PipelineState, action: TranscribeMedia, outcome: MediaOutcome
+    state: PipelineState, action: TranscribeMedia, media_outcome: MediaOutcome
 ) -> Transition:
-    if isinstance(outcome, MediaFailure):
-        return _media_failed(state, action, outcome)
+    if isinstance(media_outcome, MediaFailure):
+        return _media_failed(state, action, media_outcome)
 
-    metadata = outcome.metadata
-    markdown = _media_markdown(
-        metadata.title,
-        metadata.description,
-        metadata.uploader,
-        metadata.duration_s,
-        metadata.platform,
-        outcome.transcript,
+    media_metadata = media_outcome.metadata
+    page_markdown = _media_markdown(
+        media_metadata.title,
+        media_metadata.description,
+        media_metadata.uploader,
+        media_metadata.duration_s,
+        media_metadata.platform,
+        media_outcome.transcript,
     )
-    event = stage_event(
+    stage_event_record = stage_event(
         "media",
         "completed",
         ordinal=action.ordinal,
-        url=metadata.final_url,
-        duration_s=metadata.duration_s,
-        transcript_source=outcome.transcript_source,
-        transcript_state=outcome.transcript_state,
-        transcript_chars=len(outcome.transcript),
-        error_code=outcome.error_code,
-        error_message=outcome.error_message,
+        url=media_metadata.final_url,
+        duration_s=media_metadata.duration_s,
+        transcript_source=media_outcome.transcript_source,
+        transcript_state=media_outcome.transcript_state,
+        transcript_chars=len(media_outcome.transcript),
+        error_code=media_outcome.error_code,
+        error_message=media_outcome.error_message,
     )
-    page = ExtractedPage(
-        requested_url=metadata.requested_url,
-        final_url=metadata.final_url,
-        title=metadata.title or None,
-        extraction_state="extracted" if markdown else "empty",
-        markdown=markdown,
+    extracted_page = ExtractedPage(
+        requested_url=media_metadata.requested_url,
+        final_url=media_metadata.final_url,
+        title=media_metadata.title or None,
+        extraction_state="extracted" if page_markdown else "empty",
+        markdown=page_markdown,
         media=MediaDetails(
-            platform=metadata.platform,
-            duration_s=metadata.duration_s,
-            transcript_source=outcome.transcript_source,
-            transcript_state=outcome.transcript_state,
-            transcript_chars=len(outcome.transcript),
-            error_code=outcome.error_code,
-            error_message=outcome.error_message,
+            platform=media_metadata.platform,
+            duration_s=media_metadata.duration_s,
+            transcript_source=media_outcome.transcript_source,
+            transcript_state=media_outcome.transcript_state,
+            transcript_chars=len(media_outcome.transcript),
+            error_code=media_outcome.error_code,
+            error_message=media_outcome.error_message,
         ),
     )
-    return _finish_page(state, page, (event,))
+    return _finish_page(state, extracted_page, (stage_event_record,))
 
 
 def _media_failed(
-    state: PipelineState, action: TranscribeMedia, outcome: MediaFailure
+    state: PipelineState, action: TranscribeMedia, media_failure: MediaFailure
 ) -> Transition:
     """Keep earlier prose, try the browser for text hosts, else fail the page."""
-    event = stage_event(
+    stage_event_record = stage_event(
         "media",
         "failed",
         ordinal=action.ordinal,
         url=action.url,
-        error_code=outcome.error_code,
-        error_message=outcome.error_message,
+        error_code=media_failure.error_code,
+        error_message=media_failure.error_message,
     )
     if action.text_page is not None:
-        return _finish_page(state, action.text_page, (event,))
+        return _finish_page(state, action.text_page, (stage_event_record,))
     if is_transcribable_url(action.url) and not is_media_url(action.url):
         # A text-first host: the browser may still render something.
-        return Transition(state, _browse(action.url, action.ordinal), (event,))
-    page = ExtractedPage(
-        requested_url=outcome.requested_url,
+        return Transition(state, _browse(action.url, action.ordinal), (stage_event_record,))
+    extracted_page = ExtractedPage(
+        requested_url=media_failure.requested_url,
         extraction_state="failed",
         media=MediaDetails(
             transcript_state="failed",
-            error_code=outcome.error_code,
-            error_message=outcome.error_message,
+            error_code=media_failure.error_code,
+            error_message=media_failure.error_message,
         ),
-        error=PageError(code=outcome.error_code, message=outcome.error_message),
+        error=PageError(code=media_failure.error_code, message=media_failure.error_message),
     )
-    return _finish_page(state, page, (event,))
+    return _finish_page(state, extracted_page, (stage_event_record,))
 
 
 def http_finished(
-    state: PipelineState, action: HttpText, outcome: HttpOutcome
+    state: PipelineState, action: HttpText, http_outcome: HttpOutcome
 ) -> Transition:
     """Record the plain-HTTP page, or move on to media / the browser."""
-    if isinstance(outcome, HttpFailure):
-        event = stage_event(
+    if isinstance(http_outcome, HttpFailure):
+        stage_event_record = stage_event(
             "http",
             "failed",
             ordinal=action.ordinal,
-            url=outcome.requested_url,
-            error_code=outcome.error_code,
-            error_message=outcome.message,
+            url=http_outcome.requested_url,
+            error_code=http_outcome.error_code,
+            error_message=http_outcome.message,
         )
         return Transition(
-            state, _after_http_text(state, action.url, action.ordinal), (event,)
+            state, _after_http_text(state, action.url, action.ordinal), (stage_event_record,)
         )
 
-    page = _page_from_http(outcome)
-    event = stage_event(
+    extracted_page = _page_from_http(http_outcome)
+    stage_event_record = stage_event(
         "http",
         "completed",
         ordinal=action.ordinal,
-        url=outcome.final_url,
-        source=outcome.source,
-        markdown_bytes=len(outcome.markdown.encode("utf-8")),
+        url=http_outcome.final_url,
+        source=http_outcome.source,
+        markdown_bytes=len(http_outcome.markdown.encode("utf-8")),
     )
-    if _needs_transcript(state, outcome.markdown, action.url):
-        # A short post on a media-capable host (for example a video tweet):
-        # try the transcript, keeping this text as the fallback.
-        keep = page if outcome.markdown else None
-        action_ = TranscribeMedia(action.url, action.ordinal, text_page=keep)
-        return Transition(state, action_, (event,))
-    return _finish_page(state, page, (event,))
+    if _needs_transcript(state, http_outcome.markdown, action.url):
+        fallback_page = extracted_page if http_outcome.markdown else None
+        transcribe_action = TranscribeMedia(
+            action.url, action.ordinal, text_page=fallback_page
+        )
+        return Transition(state, transcribe_action, (stage_event_record,))
+    return _finish_page(state, extracted_page, (stage_event_record,))
 
 
-def _page_from_http(outcome: HttpSuccess) -> ExtractedPage:
+def _page_from_http(http_success: HttpSuccess) -> ExtractedPage:
     return ExtractedPage(
-        requested_url=outcome.requested_url,
-        final_url=outcome.final_url,
-        title=outcome.title or None,
-        extraction_state="extracted" if outcome.markdown else "empty",
-        markdown=outcome.markdown,
+        requested_url=http_success.requested_url,
+        final_url=http_success.final_url,
+        title=http_success.title or None,
+        extraction_state="extracted" if http_success.markdown else "empty",
+        markdown=http_success.markdown,
     )
 
 
-def _needs_transcript(state: PipelineState, markdown: str, url: str) -> bool:
+def _needs_transcript(state: PipelineState, page_markdown: str, requested_url: str) -> bool:
     """Thin text on a media-capable host is a caption, not the content."""
     return (
-        len(markdown) < THIN_TEXT_CHARS
+        len(page_markdown) < THIN_TEXT_CHARS
         and state.media_enabled
-        and is_transcribable_url(url)
+        and is_transcribable_url(requested_url)
     )
 
 
 def _media_markdown(
-    title: str,
+    media_title: str,
     description: str,
     uploader: str | None,
     duration_s: int | None,
     platform: str | None,
     transcript: str,
 ) -> str:
-    lines: list[str] = []
-    if title:
-        lines.append(f"# {title}")
-    facts = [uploader, _format_duration(duration_s), platform]
-    fact_line = " · ".join(fact for fact in facts if fact)
+    markdown_lines: list[str] = []
+    if media_title:
+        markdown_lines.append(f"# {media_title}")
+    fact_parts = [uploader, _format_duration(duration_s), platform]
+    fact_line = " · ".join(fact_text for fact_text in fact_parts if fact_text)
     if fact_line:
-        lines.extend(("", fact_line))
+        markdown_lines.extend(("", fact_line))
     if description:
-        lines.extend(("", description.strip()))
+        markdown_lines.extend(("", description.strip()))
     if transcript:
-        lines.extend(("", "## Transcript", "", transcript))
-    return "\n".join(lines).strip()
+        markdown_lines.extend(("", "## Transcript", "", transcript))
+    return "\n".join(markdown_lines).strip()
 
 
-def _format_duration(seconds: int | None) -> str | None:
-    if seconds is None or seconds < 0:
+def _format_duration(total_seconds: int | None) -> str | None:
+    if total_seconds is None or total_seconds < 0:
         return None
-    hours, remainder = divmod(seconds, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
+    hours_part, remaining_seconds = divmod(total_seconds, 3600)
+    minutes_part, seconds_part = divmod(remaining_seconds, 60)
+    if hours_part:
+        return f"{hours_part}:{minutes_part:02d}:{seconds_part:02d}"
+    return f"{minutes_part}:{seconds_part:02d}"
 
 
 def relevance_finished(
-    state: PipelineState, outcome: RelevanceOutcome
+    state: PipelineState, relevance_outcome: RelevanceOutcome
 ) -> Transition:
     candidate_count = len(state.hits)
-    if isinstance(outcome, RelevanceFailure):
+    if isinstance(relevance_outcome, RelevanceFailure):
         event = stage_event(
             "relevance",
             "failed",
             candidate_count=candidate_count,
-            error_code=outcome.error_code,
+            error_code=relevance_outcome.error_code,
         )
         return Transition(state, _next_fetch(state), (event,))
 
-    kept = [hit for hit in state.hits if hit["url"] in outcome.keep]
-    dropped = [hit for hit in state.hits if hit["url"] not in outcome.keep]
-    next_state = replace(state, hits=tuple(kept))
-    events = [
+    kept = [hit for hit in state.hits if hit["url"] in relevance_outcome.keep]
+    dropped = [hit for hit in state.hits if hit["url"] not in relevance_outcome.keep]
+    filtered_state = replace(state, hits=tuple(kept))
+    stage_events = [
         stage_event(
             "relevance",
             "completed",
@@ -727,7 +762,7 @@ def relevance_finished(
         and state.searched_pages < state.request.max_pages
     ):
         page = state.searched_pages + 1
-        events.append(
+        stage_events.append(
             trace_event(
                 "relevance.backfill",
                 page=page,
@@ -736,11 +771,11 @@ def relevance_finished(
             )
         )
         return Transition(
-            next_state,
+            filtered_state,
             Pause(SearchPage(page=page, attempt=1), kind="page"),
-            tuple(events),
+            tuple(stage_events),
         )
-    return Transition(next_state, _next_fetch(next_state), tuple(events))
+    return Transition(filtered_state, _next_fetch(filtered_state), tuple(stage_events))
 
 
 def action_started_event(
@@ -787,16 +822,16 @@ def action_started_event(
 
 
 def build_response(state: PipelineState) -> ExtractResponse:
-    pages = list(state.pages)
-    counts = _counts(pages)
+    extracted_pages = list(state.pages)
+    page_counts = _counts(extracted_pages)
     outcome: RequestOutcome = (
-        "completed_with_errors" if counts.failed else "completed"
+        "completed_with_errors" if page_counts.failed else "completed"
     )
     return ExtractResponse(
         request_id=str(state.request_id),
         outcome=outcome,
-        pages=pages,
-        counts=counts,
+        pages=extracted_pages,
+        counts=page_counts,
     )
 
 
@@ -808,100 +843,93 @@ def _next_fetch(
         return Finish()
     if state.next_hit >= min(len(state.hits), state.request.max_results):
         return Finish()
-    hit = state.hits[state.next_hit]
-    return _next_action(state, hit["url"], state.next_hit + 1)
+    next_hit_record = state.hits[state.next_hit]
+    return _next_action(state, next_hit_record["url"], state.next_hit + 1)
 
 
 def _next_action(
-    state: PipelineState, url: str, ordinal: int
+    state: PipelineState, requested_url: str, ordinal: int
 ) -> HttpText | TranscribeMedia | FetchPage:
     """Media-only hosts go straight to yt-dlp; everything else gets curl first."""
-    if is_media_url(url):
+    if is_media_url(requested_url):
         if state.media_enabled:
-            return TranscribeMedia(url, ordinal)
-        return _browse(url, ordinal)
+            return TranscribeMedia(requested_url, ordinal)
+        return _browse(requested_url, ordinal)
     if state.http_text_enabled:
-        return HttpText(url, ordinal)
-    return _browse(url, ordinal)
+        return HttpText(requested_url, ordinal)
+    return _browse(requested_url, ordinal)
 
 
 def _after_http_text(
-    state: PipelineState, url: str, ordinal: int
+    state: PipelineState, requested_url: str, ordinal: int
 ) -> TranscribeMedia | FetchPage:
-    """Where to go when the cheap HTTP read came up short."""
-    if state.media_enabled and is_transcribable_url(url):
-        return TranscribeMedia(url, ordinal)
-    return _browse(url, ordinal)
+    if state.media_enabled and is_transcribable_url(requested_url):
+        return TranscribeMedia(requested_url, ordinal)
+    return _browse(requested_url, ordinal)
 
 
-def _browse(url: str, ordinal: int) -> FetchPage:
-    return FetchPage(url=url, ordinal=ordinal, attempt=1)
+def _browse(requested_url: str, ordinal: int) -> FetchPage:
+    return FetchPage(url=requested_url, ordinal=ordinal, attempt=1)
 
 
 def _finish_page(
-    state: PipelineState, page: ExtractedPage, events: tuple[TraceEvent, ...]
+    state: PipelineState, extracted_page: ExtractedPage, stage_events: tuple[TraceEvent, ...]
 ) -> Transition:
     """Record a finished page and move on to the next hit."""
-    next_state = _page_finished(state, page)
-    return Transition(next_state, _next_fetch(next_state), events)
-
-
-def _page_finished(
-    state: PipelineState, page: ExtractedPage
-) -> PipelineState:
-    return replace(
+    updated_state = replace(
         state,
-        pages=state.pages + (page,),
+        pages=state.pages + (extracted_page,),
         next_hit=state.next_hit + 1,
     )
+    return Transition(updated_state, _next_fetch(updated_state), stage_events)
 
 
-def _hit_details(hits: Sequence[SearchHit]) -> list[dict[str, object]]:
+def _hit_details(search_hits: Sequence[SearchHit]) -> list[dict[str, object]]:
     return [
         {
-            "url": hit["url"],
-            "title": hit["title"],
-            "engines": hit["engines"],
-            "category": hit["category"],
-            "score": hit["score"],
+            "url": search_hit["url"],
+            "title": search_hit["title"],
+            "engines": search_hit["engines"],
+            "category": search_hit["category"],
+            "score": search_hit["score"],
         }
-        for hit in hits
+        for search_hit in search_hits
     ]
 
 
 def _fetch_details(
-    outcome: FetchOutcome, ordinal: int, attempt: int
+    fetch_outcome: FetchOutcome, ordinal: int, attempt: int
 ) -> dict[str, object]:
-    details: dict[str, object] = {
+    trace_details: dict[str, object] = {
         "ordinal": ordinal,
         "attempt": attempt,
-        "requested_url": outcome.requested_url,
-        "warnings": list(outcome.warnings),
+        "requested_url": fetch_outcome.requested_url,
+        "warnings": list(fetch_outcome.warnings),
     }
-    if isinstance(outcome, PageSnapshot):
-        details["final_url"] = outcome.final_url
-        details["status_code"] = outcome.status_code
-        details["content_type"] = outcome.content_type
-        details["render_state"] = outcome.render_state
-        details["html_bytes"] = len(outcome.raw_page_html.encode("utf-8"))
+    if isinstance(fetch_outcome, PageSnapshot):
+        trace_details["final_url"] = fetch_outcome.final_url
+        trace_details["status_code"] = fetch_outcome.status_code
+        trace_details["content_type"] = fetch_outcome.content_type
+        trace_details["render_state"] = fetch_outcome.render_state
+        trace_details["html_bytes"] = len(fetch_outcome.raw_page_html.encode("utf-8"))
     else:
-        details["error_code"] = outcome.error_code
-        details["message"] = outcome.message
-    return details
+        trace_details["error_code"] = fetch_outcome.error_code
+        trace_details["message"] = fetch_outcome.message
+    return trace_details
 
 
-def _counts(pages: Sequence[ExtractedPage]) -> Counts:
+def _counts(extracted_pages: Sequence[ExtractedPage]) -> Counts:
     """Tally finished pages. ``fetched`` counts pages a transport answered."""
-    states = [page.extraction_state for page in pages]
+    extraction_states = [extracted_page.extraction_state for extracted_page in extracted_pages]
     return Counts(
-        selected=len(pages),
-        fetched=sum(state != "failed" for state in states),
-        extracted=states.count("extracted"),
-        empty=states.count("empty"),
-        failed=states.count("failed"),
+        selected=len(extracted_pages),
+        fetched=sum(state != "failed" for state in extraction_states),
+        extracted=extraction_states.count("extracted"),
+        empty=extraction_states.count("empty"),
+        failed=extraction_states.count("failed"),
         transcribed=sum(
-            page.media is not None
-            and page.media.transcript_state == "extracted"
-            for page in pages
+            extracted_page.media is not None
+            and extracted_page.media.transcript_state == "extracted"
+            for extracted_page in extracted_pages
         ),
     )

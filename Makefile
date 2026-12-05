@@ -11,7 +11,7 @@ API_KEYS_FILE ?= data/api_keys.txt
 LLM_ENV_FILE ?= data/llm.env
 STT_ENV_FILE ?= data/stt.env
 
-.PHONY: install start stop searxng api-key llm-config stt-config test browser-profile
+.PHONY: install start stop searxng api-key llm-config stt-config test browser-profile db-init db-drop
 
 $(VENV):
 	$(PYTHON) -m venv $(VENV)
@@ -32,7 +32,17 @@ searxng:
 	@command -v docker >/dev/null 2>&1 || { echo "docker is required to run SearXNG"; exit 1; }
 	@docker compose up -d --wait searxng
 
-start: install api-key searxng llm-config stt-config
+db-init: install
+	@TRACE_DB_PATH="$(TRACE_DB_PATH)" $(PY) -c 'from app.tracer import close_tracer, init_tracer; init_tracer(); close_tracer()'
+
+db-drop:
+	@if command -v lsof >/dev/null 2>&1 && lsof -t "$(TRACE_DB_PATH)" >/dev/null 2>&1; then \
+		echo "Trace database is open; stop internet-use before dropping it." >&2; exit 1; \
+	fi
+	@rm -f "$(TRACE_DB_PATH)" "$(TRACE_DB_PATH)-wal" "$(TRACE_DB_PATH)-shm" "$(TRACE_DB_PATH)-journal"
+	@echo "Dropped trace database: $(TRACE_DB_PATH)"
+
+start: install api-key searxng llm-config stt-config db-init
 	@command -v ffmpeg >/dev/null 2>&1 || echo "warning: ffmpeg not found; media transcription will return descriptions only"
 	@set -a; if [ -f "$(LLM_ENV_FILE)" ]; then . "$(LLM_ENV_FILE)"; fi; if [ -f "$(STT_ENV_FILE)" ]; then . "$(STT_ENV_FILE)"; fi; set +a; \
 		SEARXNG_URL=$(SEARXNG_URL) TRACE_DB_PATH=$(TRACE_DB_PATH) API_KEYS_FILE=$(API_KEYS_FILE) \

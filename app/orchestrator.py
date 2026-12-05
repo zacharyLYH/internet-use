@@ -1,15 +1,20 @@
 import logging
 import queue
 import random
+import re
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
 from queue import Empty, Full
+from typing import TypeVar
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from app.cleaner import clean_to_markdown
+from app.deadlines import DeadlineController, DeadlineExceeded
+from app.domain_map import domain_map
 from app.fetcher import fetch_target_page
 from app.httpfetch import extract_http_text
 from app.media import transcribe_media
@@ -25,6 +30,7 @@ from app.pipeline import (
     HttpText,
     OrchestratorConfig,
     Pause,
+    PipelineError,
     PipelineState,
     SearchPage,
     TranscribeMedia,
@@ -44,13 +50,14 @@ from app.relevance import select_relevant_hits
 from app.search import SearchError, fetch_search_response
 from app.timing import elapsed_ms
 from app.tracer import (
-    TraceError,
     request_event,
     trace_event,
     write_events,
 )
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 class QueueFullError(RuntimeError):
@@ -61,41 +68,83 @@ class QueueExpiredError(RuntimeError):
     pass
 
 
+class RequestDeadlineError(RuntimeError):
+    pass
+
+
 class QueueStoppedError(RuntimeError):
     pass
+
+
+def _timeout_message(code: str) -> str:
+    if code == "domain_wait":
+        return "The site stayed busy past the domain wait budget."
+    return "The request exceeded its time budget."
+
+
+_SECRET_PARAM = re.compile(r"(?i)\b(api[_-]?key|token|password|secret)=\S+")
+MAX_RECEIPT_CHARS = 240
+
+
+def _receipt(extract_request: ExtractRequest) -> tuple[str, str]:
+    """Mode plus a bounded, redacted input summary for queue traces."""
+    query_text = (extract_request.query or "").strip()
+    url_text = (extract_request.url or "").strip()
+    if query_text or not url_text:
+        redacted_query = _SECRET_PARAM.sub(r"\1=[redacted]", query_text)
+        return "query", " ".join(redacted_query.split())[:MAX_RECEIPT_CHARS]
+    parsed_url = urlsplit(url_text)
+    hostname = parsed_url.hostname or ""
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    try:
+        port_suffix = f":{parsed_url.port}" if parsed_url.port else ""
+    except ValueError:
+        port_suffix = ""
+    summary = f"{parsed_url.scheme}://{hostname}{port_suffix}{parsed_url.path}"
+    return "url", summary[:MAX_RECEIPT_CHARS]
 
 
 @dataclass(slots=True)
 class _Job:
     request_id: UUID
     request: ExtractRequest
-    deadline: float
+    enqueued_at: float
+    deadlines: DeadlineController
     future: Future[ExtractResponse]
-    started: threading.Event
-    cancelled: threading.Event
+    started_event: threading.Event
+    cancelled_event: threading.Event
 
 
 class Orchestrator:
     def __init__(self, config: OrchestratorConfig | None = None) -> None:
         self._config = config or OrchestratorConfig()
 
-    def run(self, request_id: UUID, request: ExtractRequest) -> ExtractResponse:
-        started = time.monotonic()
-        transition = start_pipeline(request_id, request, self._config)
-        write_events(request_id, transition.events)
-        state, action = transition.state, transition.action
+    def run(
+        self,
+        request_id: UUID,
+        request: ExtractRequest,
+        deadlines: DeadlineController | None = None,
+    ) -> ExtractResponse:
+        deadlines = deadlines or DeadlineController(
+            request_id, time.monotonic() + self._config.request_timeout_s
+        )
+        started_at = time.monotonic()
+        step = start_pipeline(request_id, request, self._config)
+        write_events(request_id, step.events)
+        pipeline_state, current_action = step.state, step.action
 
         while True:
-            if isinstance(action, Finish):
-                result = build_response(state)
-                duration_ms = elapsed_ms(started)
+            if isinstance(current_action, Finish):
+                extract_response = build_response(pipeline_state)
+                duration_ms = elapsed_ms(started_at)
                 write_events(
                     request_id,
                     (
                         request_event(
-                            result.outcome,
-                            outcome=result.outcome,
-                            counts=result.counts.model_dump(),
+                            extract_response.outcome,
+                            outcome=extract_response.outcome,
+                            counts=extract_response.counts.model_dump(),
                             elapsed_ms=duration_ms,
                         ),
                     ),
@@ -104,22 +153,22 @@ class Orchestrator:
                     "request finished request_id=%s outcome=%s pages=%d"
                     " extracted=%d failed=%d elapsed_ms=%d",
                     request_id,
-                    result.outcome,
-                    result.counts.selected,
-                    result.counts.extracted,
-                    result.counts.failed,
+                    extract_response.outcome,
+                    extract_response.counts.selected,
+                    extract_response.counts.extracted,
+                    extract_response.counts.failed,
                     duration_ms,
                 )
-                return result
+                return extract_response
 
-            if isinstance(action, Fail):
-                duration_ms = elapsed_ms(started)
+            if isinstance(current_action, Fail):
+                duration_ms = elapsed_ms(started_at)
                 write_events(
                     request_id,
                     (
                         request_event(
                             "failed",
-                            error_code=action.error.code,
+                            error_code=current_action.error.code,
                             elapsed_ms=duration_ms,
                         ),
                     ),
@@ -127,92 +176,151 @@ class Orchestrator:
                 logger.warning(
                     "request failed request_id=%s error=%s elapsed_ms=%d",
                     request_id,
-                    action.error.code,
+                    current_action.error.code,
                     duration_ms,
                 )
-                raise action.error
+                raise current_action.error
 
-            if isinstance(action, Pause):
-                self._sleep(action)
-                action = action.next_action
+            if isinstance(current_action, Pause):
+                try:
+                    deadlines.sleep(self._pause_delay(current_action))
+                except DeadlineExceeded:
+                    current_action = Fail(
+                        PipelineError(
+                            "request_timeout", "The request exceeded its time budget.", 504
+                        )
+                    )
+                    continue
+                current_action = current_action.next_action
                 continue
 
-            write_events(request_id, (action_started_event(state, action),))
-            transition = self._execute(state, action)
-            write_events(request_id, transition.events)
-            state, action = transition.state, transition.action
+            write_events(request_id, (action_started_event(pipeline_state, current_action),))
+            try:
+                step = self._execute(pipeline_state, current_action, deadlines)
+            except DeadlineExceeded as exc:
+                step = Transition(
+                    pipeline_state,
+                    Fail(
+                        PipelineError(
+                            exc.code,
+                            _timeout_message(exc.code),
+                            504,
+                        )
+                    ),
+                )
+            write_events(request_id, step.events)
+            pipeline_state, current_action = step.state, step.action
 
     def _execute(
         self,
         state: PipelineState,
         action: ExecutableAction,
+        deadlines: DeadlineController,
     ) -> Transition:
         if isinstance(action, SearchPage):
-            try:
-                search_response = fetch_search_response(
-                    state.query_text,
-                    pageno=action.page,
-                    timeout_s=self._config.search_timeout_s,
-                )
-            except SearchError as exc:
-                return search_failed(state, action, exc, self._config)
-            return search_succeeded(state, action, search_response, self._config)
+            def search(stage_timeout_s: float) -> Transition:
+                try:
+                    search_response = fetch_search_response(
+                        state.query_text, pageno=action.page, timeout_s=stage_timeout_s
+                    )
+                except SearchError as exc:
+                    return search_failed(state, action, exc, self._config)
+                return search_succeeded(state, action, search_response, self._config)
+
+            return deadlines.run_stage("search", self._config.search_timeout_s, search)
 
         if isinstance(action, FetchPage):
-            outcome = fetch_target_page(
-                action.url, total_timeout_s=self._config.fetch_timeout_s
+            fetch_outcome = self._on_domain(
+                deadlines,
+                action.url,
+                "fetch",
+                self._config.fetch_timeout_s,
+                lambda stage_timeout_s: fetch_target_page(
+                    action.url, total_timeout_s=stage_timeout_s
+                ),
             )
-            return fetch_finished(state, action, outcome, self._config)
+            return fetch_finished(state, action, fetch_outcome, self._config)
 
         if isinstance(action, HttpText):
-            http_outcome = extract_http_text(
-                action.url, timeout_s=self._config.http_timeout_s
+            http_result = self._on_domain(
+                deadlines,
+                action.url,
+                "http",
+                self._config.http_timeout_s,
+                lambda stage_timeout_s: extract_http_text(
+                    action.url, timeout_s=stage_timeout_s
+                ),
             )
-            return http_finished(state, action, http_outcome)
+            return http_finished(state, action, http_result)
 
         if isinstance(action, TranscribeMedia):
-            media_outcome = transcribe_media(
+            media_result = self._on_domain(
+                deadlines,
                 action.url,
-                max_duration_s=self._config.media_duration_max_s,
-                timeout_s=self._config.media_timeout_s,
-                language_hint=self._config.stt_language or None,
+                "media",
+                self._config.media_timeout_s,
+                lambda stage_timeout_s: transcribe_media(
+                    action.url,
+                    max_duration_s=self._config.media_duration_max_s,
+                    timeout_s=stage_timeout_s,
+                    language_hint=self._config.stt_language or None,
+                    deadlines=deadlines.child(stage_timeout_s),
+                ),
             )
-            return media_finished(state, action, media_outcome)
+            return media_finished(state, action, media_result)
 
         if isinstance(action, CleanPage):
-            cleaned = clean_to_markdown(
-                action.snapshot.raw_page_html, action.snapshot.final_url
+            clean_outcome = deadlines.run_stage(
+                "clean",
+                deadlines.remaining(),
+                lambda _: clean_to_markdown(
+                    action.snapshot.raw_page_html, action.snapshot.final_url
+                ),
             )
-            return clean_finished(state, action, cleaned)
+            return clean_finished(state, action, clean_outcome)
 
         if isinstance(action, FilterHits):
-            selection = select_relevant_hits(
-                state.query_text,
-                state.hits,
-                timeout_s=self._config.llm_filter_timeout_s,
+            relevance_outcome = deadlines.run_stage(
+                "relevance",
+                self._config.llm_filter_timeout_s,
+                lambda stage_timeout_s: select_relevant_hits(
+                    state.query_text, state.hits, timeout_s=stage_timeout_s
+                ),
             )
-            return relevance_finished(state, selection)
+            return relevance_finished(state, relevance_outcome)
 
         raise TypeError(f"unsupported action: {type(action).__name__}")
 
-    def _sleep(self, pause: Pause) -> None:
-        if pause.kind == "retry":
-            time.sleep(self._config.retry_backoff_s * pause.attempt)
-        elif self._config.page_delay_max_s > 0:
-            time.sleep(
-                random.uniform(
-                    self._config.page_delay_min_s, self._config.page_delay_max_s
-                )
+    def _on_domain(
+        self,
+        deadlines: DeadlineController,
+        requested_url: str,
+        stage_name: str,
+        stage_limit_s: float,
+        stage_operation: Callable[[float], T],
+    ) -> T:
+        """Run one network stage while holding its host's permit."""
+        domain_key, domain_lock = domain_map.lock_for(requested_url)
+        with deadlines.domain_permit(
+            domain_key, domain_lock, wait_s=self._config.domain_wait_s
+        ):
+            return deadlines.run_stage(stage_name, stage_limit_s, stage_operation)
+
+    def _pause_delay(self, pause_action: Pause) -> float:
+        if pause_action.kind == "retry":
+            return self._config.retry_backoff_s * pause_action.attempt
+        if self._config.page_delay_max_s > 0:
+            return random.uniform(
+                self._config.page_delay_min_s, self._config.page_delay_max_s
             )
+        return 0.0
 
 
 class RequestQueue:
-    """Single-worker queue with a bounded wait for the caller.
+    """Bounded FIFO request queue with a configurable worker pool.
 
-    ``submit`` blocks until the worker starts the job (or the wait expires), so
-    the HTTP layer never waits longer than ``wait_s``. A job that starts late is
-    marked cancelled and the worker discards it, which is why both a ``started``
-    and a ``cancelled`` event are tracked.
+    ``submit`` blocks until a worker starts the job, so the HTTP layer never
+    waits longer than ``wait_s``.
     """
 
     def __init__(
@@ -221,77 +329,173 @@ class RequestQueue:
         *,
         max_size: int,
         wait_s: float,
+        workers: int = 4,
+        request_timeout_s: float = 300.0,
         on_worker_stop: Callable[[], None] | None = None,
     ) -> None:
         if max_size < 1:
             raise ValueError("max_size must be >= 1")
         if wait_s <= 0:
             raise ValueError("wait_s must be > 0")
+        if workers < 1 or request_timeout_s <= 0:
+            raise ValueError("workers and request_timeout_s must be positive")
         self._orchestrator = orchestrator
         self._wait_s = wait_s
+        self._request_timeout_s = request_timeout_s
         self._queue: queue.Queue[_Job | None] = queue.Queue(maxsize=max_size)
         self._stopping = threading.Event()
         self._on_worker_stop = on_worker_stop
-        self._thread = threading.Thread(
-            target=self._work, name="pipeline-worker", daemon=True
-        )
+        self._workers_lock = threading.Lock()
+        self._workers_remaining = workers
+        self._threads = [
+            threading.Thread(target=self._work, name=f"pipeline-worker-{n + 1}", daemon=True)
+            for n in range(workers)
+        ]
 
     def start(self) -> None:
-        self._thread.start()
+        for worker_thread in self._threads:
+            worker_thread.start()
 
     def stop(self) -> None:
         self._stopping.set()
-        try:
-            self._queue.put_nowait(None)
-        except Full:
-            pass
-        self._thread.join(timeout=10)
+        self._fail_pending()
+        for _ in self._threads:
+            try:
+                self._queue.put_nowait(None)
+            except Full:
+                break
+        for worker_thread in self._threads:
+            worker_thread.join(timeout=10)
+        self._fail_pending()
+
+    def _fail_pending(self) -> None:
+        """Reject jobs that never started, so shutdown is prompt and traced."""
         while True:
             try:
-                job = self._queue.get_nowait()
+                pending_job = self._queue.get_nowait()
             except Empty:
-                break
-            if job is not None and not job.future.done():
-                job.started.set()
-                job.future.set_exception(QueueStoppedError("queue stopped"))
+                return
+            if pending_job is None or pending_job.future.done():
+                continue
+            pending_job.started_event.set()
+            try:
+                self._record_queue_event(
+                    pending_job.request_id,
+                    "request.cancelled",
+                    pending_job.request,
+                    reason="shutdown",
+                    queue_wait_ms=elapsed_ms(pending_job.enqueued_at),
+                )
+            except Exception:
+                logger.warning("trace write failed while stopping queued request")
+            pending_job.future.set_exception(QueueStoppedError("queue stopped"))
 
     def submit(self, request_id: UUID, request: ExtractRequest) -> ExtractResponse:
-        job = _Job(
+        enqueued_at = time.monotonic()
+        queued_job = _Job(
             request_id=request_id,
             request=request,
-            deadline=time.monotonic() + self._wait_s,
+            enqueued_at=enqueued_at,
+            deadlines=DeadlineController(
+                request_id, enqueued_at + self._request_timeout_s
+            ),
             future=Future(),
-            started=threading.Event(),
-            cancelled=threading.Event(),
+            started_event=threading.Event(),
+            cancelled_event=threading.Event(),
+        )
+        self._record_queue_event(
+            request_id, "request.received", request, queue_depth=self._queue.qsize()
         )
         try:
-            self._queue.put_nowait(job)
+            self._queue.put_nowait(queued_job)
         except Full as exc:
+            self._record_queue_event(
+                request_id, "request.queue_rejected", request, reason="queue_full"
+            )
             raise QueueFullError("request queue is full") from exc
-        if not job.started.wait(timeout=self._wait_s):
-            job.cancelled.set()
+        if not queued_job.started_event.wait(timeout=self._wait_s):
+            queued_job.cancelled_event.set()
+            queued_job.future.cancel()
+            self._record_queue_event(
+                request_id,
+                "request.cancelled",
+                request,
+                reason="queue_expired",
+                queue_wait_ms=elapsed_ms(enqueued_at),
+            )
             raise QueueExpiredError("request timed out while queued")
-        return job.future.result()
+        try:
+            return queued_job.deadlines.wait_for(queued_job.future)
+        except DeadlineExceeded as exc:
+            if queued_job.future.done():
+                raise
+            queued_job.cancelled_event.set()
+            queued_job.future.cancel()
+            self._record_queue_event(
+                request_id,
+                "request.cancelled",
+                request,
+                reason="request_deadline",
+                elapsed_ms=elapsed_ms(enqueued_at),
+            )
+            raise RequestDeadlineError("request deadline expired") from exc
+
+    @staticmethod
+    def _record_queue_event(
+        request_id: UUID,
+        event_type: str,
+        request: ExtractRequest,
+        **details: object,
+    ) -> None:
+        mode, input_summary = _receipt(request)
+        write_events(
+            request_id,
+            (trace_event(event_type, mode=mode, input=input_summary, **details),),
+        )
 
     def _work(self) -> None:
         try:
             while True:
-                job = self._next_job()
-                if job is None:
+                queued_job = self._next_job()
+                if queued_job is None:
                     return
-                if self._expire(job):
+                if self._expire(queued_job):
                     continue
-                job.started.set()
+                queued_job.started_event.set()
                 try:
-                    result = self._orchestrator.run(job.request_id, job.request)
+                    write_events(
+                        queued_job.request_id,
+                        (
+                            trace_event(
+                                "request.dequeued",
+                                queue_wait_ms=elapsed_ms(queued_job.enqueued_at),
+                                worker=threading.current_thread().name,
+                            ),
+                        ),
+                    )
+                    extract_response = self._orchestrator.run(
+                        queued_job.request_id,
+                        queued_job.request,
+                        deadlines=queued_job.deadlines,
+                    )
                 except Exception as exc:
-                    if not job.future.done():
-                        job.future.set_exception(exc)
+                    if not queued_job.future.done():
+                        queued_job.future.set_exception(exc)
+                    else:
+                        # Nobody is waiting any more: the request already expired.
+                        logger.info(
+                            "dropped late failure request_id=%s error=%s",
+                            queued_job.request_id,
+                            type(exc).__name__,
+                        )
                 else:
-                    if not job.future.done():
-                        job.future.set_result(result)
+                    if not queued_job.future.done():
+                        queued_job.future.set_result(extract_response)
         finally:
-            if self._on_worker_stop is not None:
+            with self._workers_lock:
+                self._workers_remaining -= 1
+                last_worker = self._workers_remaining == 0
+            if last_worker and self._on_worker_stop is not None:
                 try:
                     self._on_worker_stop()
                 except Exception:
@@ -300,32 +504,20 @@ class RequestQueue:
     def _next_job(self) -> _Job | None:
         while True:
             try:
-                job = self._queue.get(timeout=0.2)
+                queued_job = self._queue.get(timeout=0.2)
             except Empty:
                 if self._stopping.is_set():
                     return None
                 continue
-            if job is None:
+            if queued_job is None:
                 return None
-            return job
+            return queued_job
 
-    def _expire(self, job: _Job) -> bool:
-        if not job.cancelled.is_set() and time.monotonic() < job.deadline:
+    def _expire(self, queued_job: _Job) -> bool:
+        if not queued_job.cancelled_event.is_set() and queued_job.deadlines.remaining() > 0:
             return False
-        try:
-            write_events(
-                job.request_id,
-                (
-                    trace_event(
-                        "request.cancelled",
-                        reason="queue_expired",
-                    ),
-                ),
-            )
-        except TraceError:
-            logger.warning("trace write failed while expiring queued request")
-        job.started.set()
-        if not job.future.done():
-            job.future.set_exception(QueueExpiredError("queue wait expired"))
+        queued_job.started_event.set()
+        if not queued_job.future.done():
+            queued_job.future.set_exception(QueueExpiredError("queue wait expired"))
         return True
 

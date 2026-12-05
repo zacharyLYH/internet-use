@@ -6,18 +6,18 @@ _TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 
 def parse_http_url(url: str) -> SplitResult | None:
     try:
-        parsed = urlsplit(url)
-        _ = parsed.port
+        parsed_url = urlsplit(url)
+        _ = parsed_url.port
     except ValueError:
         return None
     if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
+        parsed_url.scheme not in ("http", "https")
+        or not parsed_url.hostname
+        or parsed_url.username
+        or parsed_url.password
     ):
         return None
-    return parsed
+    return parsed_url
 
 
 def is_valid_http_url(url: str) -> bool:
@@ -31,21 +31,21 @@ def parse_lenient_url(url: str) -> SplitResult | None:
 
 def url_key(url: str) -> str | None:
     """Canonical comparison key for a URL, or None when it cannot be parsed."""
-    parsed = parse_lenient_url(url)
-    if parsed is None:
+    parsed_url = parse_lenient_url(url)
+    if parsed_url is None:
         return None
-    return canonical_url(parsed)
+    return canonical_url(parsed_url)
 
 
-def canonical_url(parsed: SplitResult) -> str:
+def canonical_url(parsed_url: SplitResult) -> str:
     """Stable key for dedupe and matching: lowercase scheme/host, no trailing
     slash, no fragment."""
     return urlunsplit(
         (
-            parsed.scheme.lower(),
-            parsed.netloc.lower(),
-            parsed.path.rstrip("/"),
-            parsed.query,
+            parsed_url.scheme.lower(),
+            parsed_url.netloc.lower(),
+            parsed_url.path.rstrip("/"),
+            parsed_url.query,
             "",
         )
     )
@@ -53,7 +53,8 @@ def canonical_url(parsed: SplitResult) -> str:
 
 def host_matches(host: str, domains: Iterable[str]) -> bool:
     """True when host equals one of the domains or is a subdomain of one."""
-    lowered = host.lower()
+    lowered_host = host.lower()
     return any(
-        lowered == domain or lowered.endswith(f".{domain}") for domain in domains
+        lowered_host == known_domain or lowered_host.endswith(f".{known_domain}")
+        for known_domain in domains
     )

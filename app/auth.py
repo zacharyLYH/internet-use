@@ -10,40 +10,40 @@ class AuthConfigError(RuntimeError):
     """Raised when the API key file cannot provide usable keys."""
 
 
-def load_api_keys(path: Path) -> tuple[bytes, ...]:
+def load_api_keys(key_file: Path) -> tuple[bytes, ...]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        key_lines = key_file.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise AuthConfigError("API key file is unavailable") from exc
 
-    keys = tuple(
-        line.strip().encode("utf-8")
-        for line in lines
-        if line.strip() and not line.lstrip().startswith("#")
+    api_keys = tuple(
+        key_line.strip().encode("utf-8")
+        for key_line in key_lines
+        if key_line.strip() and not key_line.lstrip().startswith("#")
     )
-    if not keys:
+    if not api_keys:
         raise AuthConfigError("API key file contains no usable keys")
 
     try:
-        if path.stat().st_mode & 0o077:
+        if key_file.stat().st_mode & 0o077:
             logger.warning("API key file permissions are broader than 0600")
     except OSError:
-        pass
-    return keys
+        logger.debug("could not check API key file permissions", exc_info=True)
+    return api_keys
 
 
 def is_authorized(
-    authorization: str | None, keys: Sequence[bytes]
+    authorization_header: str | None, api_keys: Sequence[bytes]
 ) -> bool:
-    if not authorization:
+    if not authorization_header:
         return False
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token:
+    scheme, _, bearer_token = authorization_header.partition(" ")
+    if scheme.lower() != "bearer" or not bearer_token:
         return False
-    candidate = token.strip().encode("utf-8")
-    if not candidate:
+    presented_key = bearer_token.strip().encode("utf-8")
+    if not presented_key:
         return False
-    matched = False
-    for key in keys:
-        matched |= secrets.compare_digest(candidate, key)
-    return matched
+    key_matched = False
+    for api_key in api_keys:
+        key_matched |= secrets.compare_digest(presented_key, api_key)
+    return key_matched

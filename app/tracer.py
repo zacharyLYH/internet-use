@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -8,7 +9,10 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-TRACE_DB_PATH = Path(os.getenv("TRACE_DB_PATH", "data/traces.sqlite3"))
+DEFAULT_TRACE_DB_PATH = Path("data/traces.sqlite3")
+TRACE_DB_PATH = Path(os.getenv("TRACE_DB_PATH", str(DEFAULT_TRACE_DB_PATH)))
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,19 +52,19 @@ class TraceError(RuntimeError):
     """Raised when a trace event cannot be written."""
 
 
-_lock = threading.Lock()
-_connection: sqlite3.Connection | None = None
+trace_lock = threading.Lock()
+trace_connection: sqlite3.Connection | None = None
 
 
-def init_tracer(path: str | Path | None = None) -> None:
-    global _connection
-    with _lock:
-        if _connection is not None:
+def init_tracer(db_path: str | Path | None = None) -> None:
+    global trace_connection
+    with trace_lock:
+        if trace_connection is not None:
             return
-        db_path = Path(path or TRACE_DB_PATH)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_db_path = Path(db_path or TRACE_DB_PATH)
+        resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(
-            str(db_path), timeout=5.0, check_same_thread=False
+            str(resolved_db_path), timeout=5.0, check_same_thread=False
         )
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
@@ -68,16 +72,16 @@ def init_tracer(path: str | Path | None = None) -> None:
         connection.executescript(_SCHEMA)
         connection.commit()
         try:
-            db_path.chmod(0o600)
+            resolved_db_path.chmod(0o600)
         except OSError:
-            pass
-        _connection = connection
+            logger.debug("trace database chmod failed", exc_info=True)
+        trace_connection = connection
 
 
 def close_tracer() -> None:
-    global _connection
-    with _lock:
-        connection, _connection = _connection, None
+    global trace_connection
+    with trace_lock:
+        connection, trace_connection = trace_connection, None
     if connection is not None:
         connection.close()
 
@@ -88,7 +92,7 @@ def write_events(
     """Append events in one transaction, so a stage costs a single commit."""
     if not events:
         return
-    rows = [
+    event_rows = [
         (
             str(request_id),
             event.event_type,
@@ -96,13 +100,13 @@ def write_events(
         )
         for event in events
     ]
-    with _lock:
+    with trace_lock:
         connection = _require_connection()
         try:
             connection.executemany(
                 "INSERT INTO trace_events (request_id, event_type, details_json)"
                 " VALUES (?, ?, ?)",
-                rows,
+                event_rows,
             )
             connection.commit()
         except sqlite3.Error as exc:
@@ -112,12 +116,12 @@ def write_events(
 def write_event(
     event_type: str,
     request_id: UUID | str,
-    details: Mapping[str, Any],
+    event_details: Mapping[str, Any],
 ) -> None:
-    write_events(request_id, (TraceEvent(event_type, dict(details)),))
+    write_events(request_id, (TraceEvent(event_type, dict(event_details)),))
 
 
 def _require_connection() -> sqlite3.Connection:
-    if _connection is None:
+    if trace_connection is None:
         raise TraceError("tracer is not initialized")
-    return _connection
+    return trace_connection

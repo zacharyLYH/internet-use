@@ -256,6 +256,22 @@ def test_transcriptions_reject_oversized_upload(
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "request_too_large"
 
+
+def test_unreadable_content_length_is_rejected(client: TestClient) -> None:
+    response = client.post(
+        "/v1/chat/completions",
+        content=b'{"messages": [{"role": "user", "content": "hi"}]}',
+        headers={
+            **headers(),
+            "Content-Type": "application/json",
+            "Content-Length": "not-a-number",
+        },
+    )
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "request_too_large"
+
+
 def chat(
     client: TestClient, content: str, **extra: Any
 ) -> Any:

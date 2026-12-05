@@ -7,12 +7,16 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.deadlines import DeadlineController
+from app.domain_map import DomainMap
 from app.cleaner import CleanFailure
 from app.fetcher import FetchFailure, FetchOutcome, PageSnapshot
 from app.orchestrator import (
     Orchestrator,
     QueueExpiredError,
     QueueFullError,
+    QueueStoppedError,
+    RequestDeadlineError,
     RequestQueue,
 )
 from app.pipeline import (
@@ -114,18 +118,19 @@ def test_query_paginates_dedupes_and_cleans(
 
     assert [call[1] for call in search_calls] == [1, 2]
     assert search_calls[0][0] == "query"
-    assert all(call[2] == 3.0 for call in search_calls)
+    assert all(0 < call[2] <= 3.0 for call in search_calls)
     assert [call[0] for call in fetch_calls] == [
         "https://example.com/a",
         "https://example.com/b",
     ]
-    assert all(call[1] == 4.0 for call in fetch_calls)
+    assert all(call[1] is not None and 0 < call[1] <= 4.0 for call in fetch_calls)
     assert response.outcome == "completed"
     assert response.counts.selected == 2
     assert response.counts.fetched == 2
     assert response.counts.extracted == 2
     assert response.pages[0].markdown.startswith("# Article title")
-    assert [event for event, _ in read_trace_events(trace_db, request_id)] == [
+    events = [event for event, _ in read_trace_events(trace_db, request_id)]
+    assert [event for event in events if not event.startswith("domain.")] == [
         "request.started",
         "search.started",
         "search.completed",
@@ -145,8 +150,69 @@ def test_query_paginates_dedupes_and_cleans(
         "extraction.completed",
         "request.completed",
     ]
+    assert events.count("domain.wait") == 2
+    assert events.count("domain.acquired") == 2
+    assert events.count("domain.released") == 2
 
 
+def test_metadata_filter_drops_auth_page_before_relevance_or_fetch(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {
+            "results": [
+                _hit("https://example.org/start", "Sign in - Example")
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_target_page",
+        lambda *args, **kwargs: pytest.fail("filtered URL must not be fetched"),
+    )
+    monkeypatch.setattr(
+        "app.orchestrator.select_relevant_hits",
+        lambda *args, **kwargs: pytest.fail("no candidates should reach the LLM"),
+    )
+
+    request_id = uuid4()
+    result = Orchestrator(_config(llm_filter_enabled=True)).run(
+        request_id, ExtractRequest(query="q", max_results=1, max_pages=1)
+    )
+
+    assert result.counts.selected == 0
+    normalization = dict(read_trace_events(trace_db, request_id))["normalization.completed"]
+    assert normalization["low_value_count"] == 1
+
+
+def test_filtered_search_page_backfills_from_next_page(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[int] = []
+
+    def fake_search(
+        query: str, *, pageno: int = 1, timeout_s: float = 0.0
+    ) -> dict[str, object]:
+        attempts.append(pageno)
+        title = "Sign in" if pageno == 1 else "FLOPs compute report"
+        return {"results": [_hit(f"https://example.org/page-{pageno}", title)]}
+
+    monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
+    fetched: list[str] = []
+
+    def fake_fetch(url: str, *, total_timeout_s: float | None = None) -> FetchOutcome:
+        fetched.append(url)
+        return _snapshot(url)
+
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+    response = Orchestrator(_config()).run(
+        uuid4(),
+        ExtractRequest(query="FLOPs compute", max_results=1, max_pages=2),
+    )
+
+    assert attempts == [1, 2]
+    assert fetched == ["https://example.org/page-2"]
+    assert response.counts.selected == 1
 def test_search_retries_retryable_failure(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -373,14 +439,81 @@ class _SlowOrchestrator:
     def __init__(self, delay_s: float = 0.4) -> None:
         self._delay_s = delay_s
 
-    def run(self, request_id: UUID, request: ExtractRequest) -> ExtractResponse:
+    def run(
+        self,
+        request_id: UUID,
+        request: ExtractRequest,
+        deadlines: DeadlineController | None = None,
+    ) -> ExtractResponse:
         time.sleep(self._delay_s)
         return ExtractResponse(request_id=str(request_id), outcome="completed")
 
 
+def test_domain_map_normalizes_host_and_separates_other_hosts() -> None:
+    domains = DomainMap()
+    name, first = domains.lock_for("https://www.example.com/a")
+    same_name, same = domains.lock_for("https://example.com/b")
+    other_name, other = domains.lock_for("https://other.example.com/a")
+
+    assert name == same_name == "example.com"
+    assert first is same
+    assert other_name == "other.example.com"
+    assert other is not first
+
+
+def test_queue_runs_jobs_on_multiple_workers(trace_db: Path) -> None:
+    active = 0
+    maximum = 0
+    lock = threading.Lock()
+
+    class ConcurrentOrchestrator:
+        def run(
+            self,
+            request_id: UUID,
+            request: ExtractRequest,
+            deadlines: DeadlineController | None = None,
+        ) -> ExtractResponse:
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+            time.sleep(0.15)
+            with lock:
+                active -= 1
+            return ExtractResponse(request_id=str(request_id), outcome="completed")
+
+    request_queue = RequestQueue(
+        cast(Orchestrator, ConcurrentOrchestrator()),
+        max_size=2,
+        wait_s=2.0,
+        workers=2,
+    )
+    request_queue.start()
+    results: list[ExtractResponse] = []
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(
+                request_queue.submit(
+                    uuid4(), ExtractRequest(url="https://example.com/article")
+                )
+            )
+        )
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=3)
+    request_queue.stop()
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert len(results) == 2
+    assert maximum == 2
+
+
 def test_queue_expiry_cancels_waiting_request(trace_db: Path) -> None:
     request_queue = RequestQueue(
-        cast(Orchestrator, _SlowOrchestrator()), max_size=2, wait_s=0.15
+        cast(Orchestrator, _SlowOrchestrator()), max_size=2, wait_s=0.15, workers=1
     )
     request_queue.start()
     first_result: list[ExtractResponse] = []
@@ -408,8 +541,12 @@ def test_queue_expiry_cancels_waiting_request(trace_db: Path) -> None:
     assert not first.is_alive()
     assert len(first_result) == 1
     events = read_trace_events(trace_db, second_id)
-    assert [event for event, _ in events] == ["request.cancelled"]
-    assert events[0][1] == {"reason": "queue_expired"}
+    assert [event for event, _ in events] == [
+        "request.received",
+        "request.cancelled",
+    ]
+    assert events[1][1]["reason"] == "queue_expired"
+    assert events[1][1]["mode"] == "url"
 
 
 def test_queue_full_is_reported(trace_db: Path) -> None:
@@ -417,6 +554,7 @@ def test_queue_full_is_reported(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.5)),
         max_size=1,
         wait_s=2.0,
+        workers=1,
     )
     request_queue.start()
     results: list[ExtractResponse] = []
@@ -453,6 +591,7 @@ def test_queue_runs_worker_shutdown_callback(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.0)),
         max_size=1,
         wait_s=1.0,
+        workers=1,
         on_worker_stop=lambda: called.append(True),
     )
     request_queue.start()
@@ -462,11 +601,62 @@ def test_queue_runs_worker_shutdown_callback(trace_db: Path) -> None:
     assert called == [True]
 
 
+def test_queue_stop_rejects_and_traces_queued_requests(trace_db: Path) -> None:
+    request_queue = RequestQueue(
+        cast(Orchestrator, _SlowOrchestrator(delay_s=0.4)),
+        max_size=4,
+        wait_s=5.0,
+        workers=1,
+    )
+    request_queue.start()
+    first_id, queued_id = uuid4(), uuid4()
+    first_result: list[ExtractResponse] = []
+    queued_errors: list[BaseException] = []
+
+    def run_first() -> None:
+        first_result.append(
+            request_queue.submit(first_id, ExtractRequest(url="https://example.com/a"))
+        )
+
+    def run_queued() -> None:
+        try:
+            request_queue.submit(
+                queued_id, ExtractRequest(url="https://example.com/b")
+            )
+        except BaseException as exc:  # noqa: BLE001 - captured for the assertion
+            queued_errors.append(exc)
+
+    first = threading.Thread(target=run_first)
+    first.start()
+    time.sleep(0.05)
+    queued = threading.Thread(target=run_queued)
+    queued.start()
+    time.sleep(0.05)
+    try:
+        request_queue.stop()
+    finally:
+        first.join(timeout=3)
+        queued.join(timeout=3)
+
+    assert not first.is_alive()
+    assert not queued.is_alive()
+    assert len(first_result) == 1
+    assert isinstance(queued_errors[0], QueueStoppedError)
+    events = read_trace_events(trace_db, queued_id)
+    assert [event for event, _ in events] == [
+        "request.received",
+        "request.cancelled",
+    ]
+    assert events[-1][1]["reason"] == "shutdown"
+    assert events[-1][1]["mode"] == "url"
+
+
 def test_active_job_waits_past_queue_deadline(trace_db: Path) -> None:
     request_queue = RequestQueue(
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.3)),
         max_size=1,
         wait_s=0.1,
+        workers=1,
     )
     request_queue.start()
     try:
@@ -477,6 +667,103 @@ def test_active_job_waits_past_queue_deadline(trace_db: Path) -> None:
         request_queue.stop()
 
     assert response.outcome == "completed"
+
+
+def test_request_deadline_is_traced(trace_db: Path) -> None:
+    request_id = uuid4()
+    request_queue = RequestQueue(
+        cast(Orchestrator, _SlowOrchestrator(delay_s=0.3)),
+        max_size=1,
+        wait_s=1.0,
+        workers=1,
+        request_timeout_s=0.1,
+    )
+    request_queue.start()
+    try:
+        with pytest.raises(RequestDeadlineError):
+            request_queue.submit(
+                request_id, ExtractRequest(query="private token=secret")
+            )
+    finally:
+        request_queue.stop()
+
+    events = read_trace_events(trace_db, request_id)
+    assert events[0][0] == "request.received"
+    assert events[0][1]["mode"] == "query"
+    assert "token=[redacted]" in events[0][1]["input"]
+    assert events[-1][1]["reason"] == "request_deadline"
+
+
+def test_search_pages_dedupe_equivalent_urls(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = {
+        1: [_hit("https://example.com/a", "A")],
+        2: [
+            _hit("https://example.com/a/", "A again"),
+            _hit("https://example.com/b", "B"),
+        ],
+    }
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": pages[pageno]},
+    )
+    fetch_calls: list[str] = []
+
+    def fake_fetch(
+        url: str, *, total_timeout_s: float | None = None
+    ) -> FetchOutcome:
+        fetch_calls.append(url)
+        return _snapshot(url)
+
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = Orchestrator(_config()).run(
+        uuid4(), ExtractRequest(query="q", max_results=3, max_pages=2)
+    )
+
+    assert fetch_calls == ["https://example.com/a", "https://example.com/b"]
+    assert response.counts.selected == 2
+
+
+def test_busy_domain_fails_with_a_typed_domain_wait(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, busy = DomainMap().lock_for("https://example.com/a")
+    busy.acquire()
+    monkeypatch.setattr(
+        "app.orchestrator.domain_map.lock_for", lambda url: ("example.com", busy)
+    )
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_target_page",
+        lambda *args, **kwargs: pytest.fail("the fetch must not run while busy"),
+    )
+
+    request_id = uuid4()
+    started = time.monotonic()
+    try:
+        with pytest.raises(PipelineError) as raised:
+            Orchestrator(_config(domain_wait_s=0.05)).run(
+                request_id, ExtractRequest(url="https://example.com/a")
+            )
+    finally:
+        busy.release()
+
+    assert time.monotonic() - started < 5.0
+    assert raised.value.code == "domain_wait"
+    assert raised.value.status_code == 504
+    events = read_trace_events(trace_db, request_id)
+    assert [event for event, _ in events][-1] == "request.failed"
+    assert "domain.timeout" in [event for event, _ in events]
+    assert dict(events)["stage.timeout"]["error_code"] == "domain_wait"
+
+
+def test_domain_wait_budget_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DOMAIN_WAIT_S", "2.5")
+    assert OrchestratorConfig.from_env().domain_wait_s == 2.5
+
+    with pytest.raises(ValueError):
+        OrchestratorConfig(domain_wait_s=0)
 
 
 def test_pagination_respects_max_pages(
@@ -617,6 +904,8 @@ def test_llm_filter_drops_irrelevant_hits(
         ExtractRequest(query=" python ", max_results=3, max_pages=1),
     )
 
+    timeout = seen.pop("timeout")
+    assert isinstance(timeout, float) and 0 < timeout <= 10.0
     assert seen == {
         "query": "python",
         "urls": [
@@ -624,7 +913,6 @@ def test_llm_filter_drops_irrelevant_hits(
             "https://example.com/b",
             "https://example.com/c",
         ],
-        "timeout": 10.0,
     }
     assert fetch_calls == [
         "https://example.com/a",
