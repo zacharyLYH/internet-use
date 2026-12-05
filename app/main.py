@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 # Stands in for a chat model name: the extraction pipeline is the "model".
 DEFAULT_CHAT_MODEL = "internet-use"
+MAX_TRACED_VALIDATION_ERRORS = 10
 
 _ENV_OVERRIDES: dict[str, EnvOverride] = {
     "trace_db_path": EnvOverride("TRACE_DB_PATH", Path),
@@ -209,7 +210,11 @@ def create_app(
         request: Request, error: RequestValidationError
     ) -> JSONResponse:
         request_id = _request_id(request)
-        trace_failure = await _record(request_id, "request.validation_failed", {})
+        trace_failure = await _record(
+            request_id,
+            "request.validation_failed",
+            {"errors": _validation_errors(error)},
+        )
         if trace_failure is not None:
             return trace_failure
         return _error_response(
@@ -499,6 +504,22 @@ def _body_too_large(content_length_header: str | None, limit_bytes: int) -> bool
     except ValueError:
         logger.debug("unreadable content-length=%r", content_length_header)
         return True
+
+
+def _validation_errors(error: RequestValidationError) -> list[dict[str, str]]:
+    """Where the body failed and why. The submitted values are not recorded."""
+    return [
+        {
+            "field": ".".join(
+                str(location_part)
+                for location_part in details["loc"]
+                if location_part != "body"
+            ),
+            "reason": str(details["type"]),
+            "message": str(details["msg"]),
+        }
+        for details in list(error.errors())[:MAX_TRACED_VALIDATION_ERRORS]
+    ]
 
 
 def _trace_unavailable(request_id: UUID) -> JSONResponse:

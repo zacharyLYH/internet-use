@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -47,9 +47,9 @@ def e2e_browser(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Browser]:
         instance.close()
 
 
-@pytest.fixture
-def client(
-    tmp_path: Path, e2e_browser: Browser
+@contextmanager
+def _running_client(
+    tmp_path: Path, *, fetch_timeout_s: float = 10.0
 ) -> Iterator[TestClient]:
     keys_file = tmp_path / "api_keys.txt"
     keys_file.write_text(f"# test keys\n{API_KEY}\n", encoding="utf-8")
@@ -64,7 +64,7 @@ def client(
     )
     config = OrchestratorConfig(
         search_timeout_s=8.0,
-        fetch_timeout_s=10.0,
+        fetch_timeout_s=fetch_timeout_s,
         search_retries=0,
         fetch_retries=0,
         retry_backoff_s=0.0,
@@ -77,6 +77,23 @@ def client(
     finally:
         close_tracer()
         remove_sqlite_database(db_path)
+
+
+@pytest.fixture
+def client(
+    tmp_path: Path, e2e_browser: Browser
+) -> Iterator[TestClient]:
+    with _running_client(tmp_path) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def impatient_client(
+    tmp_path: Path, e2e_browser: Browser
+) -> Iterator[TestClient]:
+    """The same app, with a fetch budget shorter than the site's slow pages."""
+    with _running_client(tmp_path, fetch_timeout_s=1.0) as test_client:
+        yield test_client
 
 
 def _headers(key: str | None = API_KEY) -> dict[str, str]:
@@ -588,3 +605,89 @@ def test_http_failure_falls_back_to_the_browser(
     assert "http.failed" in event_types
     assert "fetch.completed" in event_types
     assert _completed(events)["counts"]["extracted"] == 1
+
+
+def test_page_that_outlives_its_fetch_budget_still_returns(
+    impatient_client: TestClient, site: str
+) -> None:
+    """A transport that answers late answered: keep the page, mark it partial.
+
+    ``/never-settles`` renders, but its DOM keeps changing, so the browser polls
+    until its budget is gone and then reports what it has. That report lands just
+    after the fetch budget, and it is still the page's real outcome.
+    """
+    response = _post(impatient_client, {"url": f"{site}/never-settles"})
+
+    assert response.status_code == 200
+    events = _events(impatient_client, response)
+    fetch = dict(events)["fetch.completed"]
+    assert fetch["requested_url"] == f"{site}/never-settles"
+    assert fetch["render_state"] == "partial"
+    assert "render_timeout" in fetch["warnings"]
+    assert _completed(events)["counts"]["failed"] == 0
+
+
+def test_inflected_query_terms_still_select_the_result(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``transformers`` has to match a result that only says ``transformer``."""
+
+    def fake_search(
+        query: str, pageno: int = 1, timeout_s: float = 15.0
+    ) -> dict[str, object]:
+        if pageno != 1:
+            return {"results": []}
+        return {
+            "results": [
+                {
+                    "title": "Transformer - Wikipedia",
+                    "url": "https://en.wikipedia.org/wiki/Transformer",
+                    "content": (
+                        "A transformer is a deep learning architecture that "
+                        "learns context through attention."
+                    ),
+                    "engines": ["wikipedia"],
+                    "category": "general",
+                    "score": 1.0,
+                }
+            ]
+        }
+
+    def fake_http(url: str, **kwargs: object) -> HttpSuccess:
+        return HttpSuccess(
+            requested_url=url,
+            final_url=url,
+            title="Transformer",
+            markdown="# Transformer\n\n" + "Attention over sequences. " * 20,
+            source="http",
+        )
+
+    monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
+    monkeypatch.setattr("app.orchestrator.extract_http_text", fake_http)
+
+    response = _post(
+        client,
+        {"query": "how do transformers work", "max_results": 1, "max_pages": 1},
+    )
+
+    assert response.status_code == 200
+    events = _events(client, response)
+    normalization = dict(events)["normalization.completed"]
+    assert normalization["low_value_count"] == 0
+    assert normalization["selected_count"] == 1
+    assert "Attention over sequences." in _content(response)
+
+
+def test_validation_failure_trace_names_the_failing_field(
+    client: TestClient,
+) -> None:
+    response = client.post(
+        "/v1/chat/completions", json={"messages": []}, headers=_headers()
+    )
+
+    assert response.status_code == 400
+    events = read_trace_events(_db_path(client), response.json()["request_id"])
+    validation_errors = dict(events)["request.validation_failed"]["errors"]
+    assert [error["field"] for error in validation_errors] == ["messages"]
+    assert validation_errors[0]["reason"]
+    assert validation_errors[0]["message"]

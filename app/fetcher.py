@@ -90,6 +90,8 @@ NAV_TIMEOUT_MS = int(os.getenv("NAV_TIMEOUT_MS", "30000"))
 SETTLE_TIMEOUT_S = float(os.getenv("SETTLE_TIMEOUT_S", "8"))
 TOTAL_TIMEOUT_S = float(os.getenv("TOTAL_TIMEOUT_S", "30"))
 CHALLENGE_WAIT_S = float(os.getenv("CHALLENGE_WAIT_S", "5"))
+# A wall shows a line or two of text; an article about one shows paragraphs.
+CHALLENGE_TEXT_CHARS = 500
 
 # Playwright's sync API is bound to the thread that started it, so launch, fetch,
 # close, and stop all run on this one thread. The pool must outlive requests
@@ -299,14 +301,18 @@ class Browser:
                 page_warnings.add("render_timeout")
             page_html = page.content()
             page_title = page.title()
-            if _looks_like_challenge(page_title, page_html):
+            visible_text_chars = _text_length(page)
+            is_interstitial = _is_thin(visible_text_chars) and _looks_like_challenge(
+                page_title, page_html
+            )
+            if is_interstitial:
                 self._wait_for_challenge(page, started_at, time_budget_s)
                 page_html = page.content()
                 page_title = page.title()
-            visible_text_chars = _text_length(page)
+                visible_text_chars = _text_length(page)
             if visible_text_chars == 0:
                 page_warnings.add("empty_render")
-            if _looks_like_challenge(page_title, page_html):
+            if is_interstitial:
                 page_warnings.add("possible_challenge")
             if failed_resource_count:
                 page_warnings.add("resource_failures")
@@ -456,6 +462,14 @@ def _looks_like_challenge(page_title: str, page_html: str) -> bool:
     visible_html = _SCRIPT_STYLE.sub(" ", page_html[:20000])
     haystack = f"{page_title}\n{visible_html[:5000]}".lower()
     return any(marker in haystack for marker in _CHALLENGE_MARKERS)
+
+
+def _is_thin(visible_text_chars: int | None) -> bool:
+    """True when the page has too little text to be anything but a wall.
+
+    A wall shows a line or two; an article *about* CAPTCHAs shows paragraphs.
+    """
+    return visible_text_chars is None or visible_text_chars < CHALLENGE_TEXT_CHARS
 
 
 _playwright_driver_lock = threading.Lock()

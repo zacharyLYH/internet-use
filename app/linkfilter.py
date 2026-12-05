@@ -122,6 +122,8 @@ QUERY_STOP_WORDS = frozenset(
     "a an and are as at be by for from in into is it of on or the to was were with"
     .split()
 )
+# Long enough to keep distinct words apart, short enough to join inflections.
+STEM_CHARS = 6
 
 
 def low_value_result_reason(
@@ -138,7 +140,7 @@ def low_value_result_reason(
     query_keywords = _content_terms(query) - QUERY_STOP_WORDS
     if len(query_keywords) > 1:
         result_keywords = _content_terms(f"{title} {snippet}")
-        if not query_keywords.intersection(result_keywords):
+        if not _stems(query_keywords) & _stems(result_keywords):
             return "query_term_mismatch"
     return None
 
@@ -148,6 +150,14 @@ def _content_terms(raw_text: str) -> set[str]:
         word
         for word in re.findall(r"[a-z0-9]+", raw_text.lower())
         if len(word) > 1 and (not word.isdigit() or len(word) > 2)
+    }
+
+
+def _stems(content_terms: set[str]) -> set[str]:
+    """Crude stems, so ``transformers`` still matches ``transformer``."""
+    return {
+        (term[:-1] if len(term) > 3 and term.endswith("s") else term)[:STEM_CHARS]
+        for term in content_terms
     }
 
 

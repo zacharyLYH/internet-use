@@ -58,9 +58,10 @@ class DeadlineController:
             if time.monotonic() >= self.expires_at:
                 self._expired(stage_name)
             raise
-        if time.monotonic() >= stage_deadline:
-            code = "request_timeout" if self.remaining() == 0 else "stage_timeout"
-            self._expired(stage_name, code)
+        # A stage that answered after its own limit still answered; only the
+        # request budget, not the stage budget, can void a finished result.
+        if time.monotonic() >= self.expires_at:
+            self._expired(stage_name)
         return stage_result
 
     def sleep(self, pause_s: float) -> None:

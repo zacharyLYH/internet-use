@@ -72,6 +72,23 @@ def test_challenge_is_warned(browser: Browser, site: str) -> None:
     assert "possible_challenge" in outcome.warnings
 
 
+def test_page_that_only_mentions_a_challenge_is_content(
+    tmp_path: Path, site: str
+) -> None:
+    """An article about CAPTCHAs is not a wall: no warning, and no wait for it."""
+    article_browser = headless_browser(tmp_path / "profile", challenge_wait_s=8.0)
+    try:
+        started = time.monotonic()
+        outcome = article_browser.fetch(f"{site}/captcha-article")
+        elapsed_s = time.monotonic() - started
+    finally:
+        article_browser.close()
+
+    assert isinstance(outcome, PageSnapshot)
+    assert "possible_challenge" not in outcome.warnings
+    assert elapsed_s < 6.0
+
+
 def test_long_polling_does_not_block(browser: Browser, site: str) -> None:
     started = time.monotonic()
     outcome = browser.fetch(f"{site}/longpoll")

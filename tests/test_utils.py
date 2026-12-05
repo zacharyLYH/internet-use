@@ -27,6 +27,21 @@ EMPTY_HTML = """<!doctype html><html><head><title>Empty</title></head><body>
 CHALLENGE_HTML = """<!doctype html><html><head><title>Access Denied</title></head>
 <body>Please verify you are human</body></html>"""
 
+# Content that merely talks about walls: it must not be mistaken for one.
+CAPTCHA_ARTICLE_HTML = """<!doctype html><html><head><title>How CAPTCHAs work</title>
+</head><body><article><h1>How CAPTCHAs work</h1>
+<p>A CAPTCHA is a challenge that tells humans apart from bots. The tests are
+generated from images, audio, and behaviour, and each year they get harder for
+machines to solve. Sites also answer crawlers with an access denied page, and
+that interstitial is exactly what this article is about.</p>
+<p>Solving them at scale is expensive, so most scrapers give up instead of
+paying for a solver. That is the whole point of the challenge: raising the cost
+of automation above the value of the content behind the wall.</p>
+<p>When a site shows you one, it is usually deciding whether your session looks
+human. Cookies, fingerprints, and timing all feed that decision, which is why a
+fresh browser profile is treated more harshly than an established one.</p>
+</article></body></html>"""
+
 SPA_HTML = """<!doctype html><html><head><title>SPA</title></head><body>
 <script>setTimeout(() => { document.body.innerHTML =
 '<p>rendered by js</p>'; }, 50);</script></body></html>"""
@@ -66,6 +81,8 @@ class SiteHandler(BaseHTTPRequestHandler):
             self._send(EMPTY_HTML)
         elif path == "/challenge":
             self._send(CHALLENGE_HTML)
+        elif path == "/captcha-article":
+            self._send(CAPTCHA_ARTICLE_HTML)
         elif path == "/spa":
             self._send(SPA_HTML)
         elif path == "/longpoll":
@@ -143,6 +160,7 @@ def headless_browser(
     nav_timeout_ms: int = 5000,
     settle_timeout_s: float = 2.0,
     total_timeout_s: float = 10.0,
+    challenge_wait_s: float = 0.0,
 ) -> Browser:
     return Browser(
         profile_dir=profile_dir,
@@ -152,7 +170,7 @@ def headless_browser(
         nav_timeout_ms=nav_timeout_ms,
         settle_timeout_s=settle_timeout_s,
         total_timeout_s=total_timeout_s,
-        challenge_wait_s=0.0,
+        challenge_wait_s=challenge_wait_s,
     )
 
 
