@@ -23,7 +23,6 @@ pytestmark = pytest.mark.skipif(
     reason="set RUN_LIVE_TESTS=1 to hit live sites",
 )
 
-# The URL pasted into the app that returned no content (see traces.sqlite3).
 X_URL = "https://x.com/majmudaradam/status/2127683064730108036?a=aZ_4"
 X_EXCERPT = "agents will be better than humans at every single skill"
 REDDIT_URL = (
@@ -76,7 +75,6 @@ def test_live_x_url_through_the_pipeline(tmp_path: Path) -> None:
     assert page["extraction_state"] == "extracted"
     assert X_EXCERPT in page["markdown"]
     assert "http.completed" in events
-    # Long text wins: no browser and no yt-dlp for a text thread.
     assert "fetch.started" not in events
     assert "media.started" not in events
 
@@ -94,8 +92,6 @@ def test_live_reddit_never_reports_a_media_error(tmp_path: Path) -> None:
     body, events = _run(tmp_path, REDDIT_URL)
     page = body["pages"][0]  # type: ignore[index]
 
-    # Reddit may block the runner; what must never happen is the old behaviour
-    # of reporting a media error for a text thread.
     error = page["error"] or {}
     assert error.get("code") != "media_unavailable"
     assert events[0] == "request.started"

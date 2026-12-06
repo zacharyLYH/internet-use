@@ -7,15 +7,18 @@ from app.media import MediaFailure, MediaMetadata, MediaSuccess
 from app.pipeline import (
     CleanPage,
     ExtractRequest,
+    FetchBatch,
     FetchPage,
     Finish,
     HttpText,
     OrchestratorConfig,
     TranscribeMedia,
+    Transition,
     build_response,
     clean_finished,
     http_finished,
     media_finished,
+    next_page_action,
     start_pipeline,
 )
 
@@ -72,13 +75,21 @@ def _media_ok(url: str) -> MediaSuccess:
     )
 
 
+def _page_action(transition: Transition) -> HttpText | TranscribeMedia | FetchPage:
+    """A URL request is a batch of one; expand it to the first page's action."""
+    assert isinstance(transition.action, FetchBatch)
+    target = transition.action.targets[0]
+    return next_page_action(transition.state, target.url, target.ordinal)
+
+
 def test_every_text_page_starts_with_plain_http() -> None:
     for url in (ARTICLE_URL, X_URL):
         transition = start_pipeline(
             uuid4(), ExtractRequest(url=url), _config(stt_enabled=True)
         )
-        assert isinstance(transition.action, HttpText)
-        assert transition.action.url == url
+        page_action = _page_action(transition)
+        assert isinstance(page_action, HttpText)
+        assert page_action.url == url
 
 
 def test_media_only_hosts_still_go_straight_to_yt_dlp() -> None:
@@ -86,8 +97,9 @@ def test_media_only_hosts_still_go_straight_to_yt_dlp() -> None:
         uuid4(), ExtractRequest(url=YOUTUBE_URL), _config(stt_enabled=True)
     )
 
-    assert isinstance(transition.action, TranscribeMedia)
-    assert transition.action.text_page is None
+    page_action = _page_action(transition)
+    assert isinstance(page_action, TranscribeMedia)
+    assert page_action.text_page is None
 
 
 def test_media_only_hosts_scrape_when_stt_is_off() -> None:
@@ -95,7 +107,7 @@ def test_media_only_hosts_scrape_when_stt_is_off() -> None:
         uuid4(), ExtractRequest(url=YOUTUBE_URL), _config(stt_enabled=False)
     )
 
-    assert isinstance(transition.action, FetchPage)
+    assert isinstance(_page_action(transition), FetchPage)
 
 
 def test_http_can_be_disabled() -> None:
@@ -105,7 +117,7 @@ def test_http_can_be_disabled() -> None:
         _config(http_text_enabled=False),
     )
 
-    assert isinstance(transition.action, FetchPage)
+    assert isinstance(_page_action(transition), FetchPage)
 
 
 def test_long_text_wins_over_transcription() -> None:

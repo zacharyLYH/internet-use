@@ -5,8 +5,8 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from queue import Empty, Full
 from typing import TypeVar
 from urllib.parse import urlsplit
@@ -14,17 +14,22 @@ from uuid import UUID
 
 from app.cleaner import clean_to_markdown
 from app.deadlines import DeadlineController, DeadlineExceeded
+from app.defaults import REQUEST_TIMEOUT_S
 from app.domain_map import domain_map
 from app.fetcher import fetch_target_page
 from app.httpfetch import extract_http_text
 from app.media import transcribe_media
 from app.pipeline import (
+    Action,
     CleanPage,
     ExecutableAction,
+    ExtractedPage,
     ExtractRequest,
     ExtractResponse,
     Fail,
+    FetchBatch,
     FetchPage,
+    FetchTarget,
     FilterHits,
     Finish,
     HttpText,
@@ -36,11 +41,14 @@ from app.pipeline import (
     TranscribeMedia,
     Transition,
     action_started_event,
+    batch_finished,
     build_response,
     clean_finished,
+    failed_page,
     fetch_finished,
     http_finished,
     media_finished,
+    next_page_action,
     relevance_finished,
     search_failed,
     search_succeeded,
@@ -50,7 +58,10 @@ from app.relevance import select_relevant_hits
 from app.search import SearchError, fetch_search_response
 from app.timing import elapsed_ms
 from app.tracer import (
+    TraceError,
+    TraceEvent,
     request_event,
+    stage_event,
     trace_event,
     write_events,
 )
@@ -74,6 +85,18 @@ class RequestDeadlineError(RuntimeError):
 
 class QueueStoppedError(RuntimeError):
     pass
+
+
+def _start_events(
+    state: PipelineState, action: ExecutableAction
+) -> tuple[TraceEvent, ...]:
+    """A batch traces each page's first stage up front, in ordinal order."""
+    if isinstance(action, FetchBatch):
+        return tuple(
+            action_started_event(state, next_page_action(state, target.url, target.ordinal))
+            for target in action.targets
+        )
+    return (action_started_event(state, action),)
 
 
 def _timeout_message(code: str) -> str:
@@ -103,6 +126,15 @@ def _receipt(extract_request: ExtractRequest) -> tuple[str, str]:
         port_suffix = ""
     summary = f"{parsed_url.scheme}://{hostname}{port_suffix}{parsed_url.path}"
     return "url", summary[:MAX_RECEIPT_CHARS]
+
+
+@dataclass(frozen=True, slots=True)
+class PageResult:
+    """One page's outcome and trace events, owned by the batch parent."""
+
+    ordinal: int
+    page: ExtractedPage
+    events: tuple[TraceEvent, ...]
 
 
 @dataclass(slots=True)
@@ -136,50 +168,10 @@ class Orchestrator:
 
         while True:
             if isinstance(current_action, Finish):
-                extract_response = build_response(pipeline_state)
-                duration_ms = elapsed_ms(started_at)
-                write_events(
-                    request_id,
-                    (
-                        request_event(
-                            extract_response.outcome,
-                            outcome=extract_response.outcome,
-                            counts=extract_response.counts.model_dump(),
-                            elapsed_ms=duration_ms,
-                        ),
-                    ),
-                )
-                logger.info(
-                    "request finished request_id=%s outcome=%s pages=%d"
-                    " extracted=%d failed=%d elapsed_ms=%d",
-                    request_id,
-                    extract_response.outcome,
-                    extract_response.counts.selected,
-                    extract_response.counts.extracted,
-                    extract_response.counts.failed,
-                    duration_ms,
-                )
-                return extract_response
+                return self._report_success(request_id, pipeline_state, started_at)
 
             if isinstance(current_action, Fail):
-                duration_ms = elapsed_ms(started_at)
-                write_events(
-                    request_id,
-                    (
-                        request_event(
-                            "failed",
-                            error_code=current_action.error.code,
-                            elapsed_ms=duration_ms,
-                        ),
-                    ),
-                )
-                logger.warning(
-                    "request failed request_id=%s error=%s elapsed_ms=%d",
-                    request_id,
-                    current_action.error.code,
-                    duration_ms,
-                )
-                raise current_action.error
+                raise self._report_failure(request_id, current_action.error, started_at)
 
             if isinstance(current_action, Pause):
                 try:
@@ -187,14 +179,16 @@ class Orchestrator:
                 except DeadlineExceeded:
                     current_action = Fail(
                         PipelineError(
-                            "request_timeout", "The request exceeded its time budget.", 504
+                            "request_timeout",
+                            _timeout_message("request_timeout"),
+                            504,
                         )
                     )
                     continue
                 current_action = current_action.next_action
                 continue
 
-            write_events(request_id, (action_started_event(pipeline_state, current_action),))
+            write_events(request_id, _start_events(pipeline_state, current_action))
             try:
                 step = self._execute(pipeline_state, current_action, deadlines)
             except DeadlineExceeded as exc:
@@ -211,12 +205,64 @@ class Orchestrator:
             write_events(request_id, step.events)
             pipeline_state, current_action = step.state, step.action
 
+    def _report_success(
+        self, request_id: UUID, state: PipelineState, started_at: float
+    ) -> ExtractResponse:
+        extract_response = build_response(state)
+        duration_ms = elapsed_ms(started_at)
+        counts = extract_response.counts
+        write_events(
+            request_id,
+            (
+                request_event(
+                    extract_response.outcome,
+                    outcome=extract_response.outcome,
+                    counts=counts.model_dump(),
+                    elapsed_ms=duration_ms,
+                ),
+            ),
+        )
+        logger.info(
+            "request finished request_id=%s outcome=%s pages=%d"
+            " extracted=%d failed=%d elapsed_ms=%d",
+            request_id,
+            extract_response.outcome,
+            counts.selected,
+            counts.extracted,
+            counts.failed,
+            duration_ms,
+        )
+        return extract_response
+
+    def _report_failure(
+        self, request_id: UUID, error: PipelineError, started_at: float
+    ) -> PipelineError:
+        duration_ms = elapsed_ms(started_at)
+        write_events(
+            request_id,
+            (
+                request_event(
+                    "failed", error_code=error.code, elapsed_ms=duration_ms
+                ),
+            ),
+        )
+        logger.warning(
+            "request failed request_id=%s error=%s elapsed_ms=%d",
+            request_id,
+            error.code,
+            duration_ms,
+        )
+        return error
+
     def _execute(
         self,
         state: PipelineState,
         action: ExecutableAction,
         deadlines: DeadlineController,
     ) -> Transition:
+        if isinstance(action, FetchBatch):
+            return self._execute_batch(state, action, deadlines)
+
         if isinstance(action, SearchPage):
             def search(stage_timeout_s: float) -> Transition:
                 try:
@@ -291,6 +337,100 @@ class Orchestrator:
 
         raise TypeError(f"unsupported action: {type(action).__name__}")
 
+    def _execute_batch(
+        self,
+        state: PipelineState,
+        batch: FetchBatch,
+        deadlines: DeadlineController,
+    ) -> Transition:
+        """Fetch every target concurrently, then fold the pages back in order."""
+        pool = ThreadPoolExecutor(
+            max_workers=min(self._config.fetch_parallelism, len(batch.targets)),
+            thread_name_prefix="fetch",
+        )
+        try:
+            futures = [
+                pool.submit(
+                    self._run_page,
+                    state,
+                    target,
+                    next_page_action(state, target.url, target.ordinal),
+                    deadlines,
+                )
+                for target in batch.targets
+            ]
+            results = [
+                self._collect_page(target, future, deadlines)
+                for target, future in zip(batch.targets, futures)
+            ]
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        results.sort(key=lambda result: result.ordinal)
+        return batch_finished(
+            state,
+            [result.page for result in results],
+            tuple(event for result in results for event in result.events),
+        )
+
+    @staticmethod
+    def _collect_page(
+        target: FetchTarget, future: Future[PageResult], deadlines: DeadlineController
+    ) -> PageResult:
+        """One page's failure must not discard its already-finished siblings."""
+        try:
+            return deadlines.wait_for(future)
+        except (DeadlineExceeded, TraceError):
+            raise
+        except Exception:
+            logger.exception(
+                "page task failed ordinal=%d url=%s", target.ordinal, target.url
+            )
+            return PageResult(
+                target.ordinal,
+                failed_page(
+                    target.url, "internal_error", "The page failed unexpectedly."
+                ),
+                (
+                    stage_event(
+                        "fetch",
+                        "failed",
+                        ordinal=target.ordinal,
+                        url=target.url,
+                        error_code="internal_error",
+                    ),
+                ),
+            )
+
+    def _run_page(
+        self,
+        state: PipelineState,
+        target: FetchTarget,
+        first_action: ExecutableAction,
+        deadline: DeadlineController,
+    ) -> PageResult:
+        """Read one page end to end, touching only config, deadlines and domain_map."""
+        deadline.sleep(self._page_delay())
+        page_state = replace(state, pages=())
+        action: Action = first_action
+        events: list[TraceEvent] = []
+        while not isinstance(action, (Finish, Fail)):
+            if isinstance(action, Pause):
+                deadline.sleep(self._pause_delay(action))
+                action = action.next_action
+                events.append(action_started_event(page_state, action))
+                continue
+            step = self._execute(page_state, action, deadline)
+            events.extend(step.events)
+            page_state, action = step.state, step.action
+            if not isinstance(action, (Finish, Fail, Pause)):
+                events.append(action_started_event(page_state, action))
+        if isinstance(action, Fail):
+            page = failed_page(target.url, action.error.code, action.error.message)
+        else:
+            page = page_state.pages[0]
+        return PageResult(target.ordinal, page, tuple(events))
+
     def _on_domain(
         self,
         deadlines: DeadlineController,
@@ -309,18 +449,21 @@ class Orchestrator:
     def _pause_delay(self, pause_action: Pause) -> float:
         if pause_action.kind == "retry":
             return self._config.retry_backoff_s * pause_action.attempt
-        if self._config.page_delay_max_s > 0:
-            return random.uniform(
-                self._config.page_delay_min_s, self._config.page_delay_max_s
-            )
-        return 0.0
+        return self._page_delay()
+
+    def _page_delay(self) -> float:
+        if self._config.page_delay_max_s <= 0:
+            return 0.0
+        return random.uniform(
+            self._config.page_delay_min_s, self._config.page_delay_max_s
+        )
 
 
 class RequestQueue:
-    """Bounded FIFO request queue with a configurable worker pool.
+    """Bounded FIFO request queue draining through one worker thread.
 
-    ``submit`` blocks until a worker starts the job, so the HTTP layer never
-    waits longer than ``wait_s``.
+    One request at a time; ``submit`` blocks until the worker starts the job, so
+    the HTTP layer never waits longer than ``wait_s``.
     """
 
     def __init__(
@@ -329,43 +472,36 @@ class RequestQueue:
         *,
         max_size: int,
         wait_s: float,
-        workers: int = 4,
-        request_timeout_s: float = 300.0,
+        request_timeout_s: float = REQUEST_TIMEOUT_S,
         on_worker_stop: Callable[[], None] | None = None,
     ) -> None:
         if max_size < 1:
             raise ValueError("max_size must be >= 1")
-        if wait_s <= 0:
-            raise ValueError("wait_s must be > 0")
-        if workers < 1 or request_timeout_s <= 0:
-            raise ValueError("workers and request_timeout_s must be positive")
+        if wait_s <= 0 or request_timeout_s <= 0:
+            raise ValueError("wait_s and request_timeout_s must be positive")
         self._orchestrator = orchestrator
         self._wait_s = wait_s
         self._request_timeout_s = request_timeout_s
         self._queue: queue.Queue[_Job | None] = queue.Queue(maxsize=max_size)
         self._stopping = threading.Event()
         self._on_worker_stop = on_worker_stop
-        self._workers_lock = threading.Lock()
-        self._workers_remaining = workers
-        self._threads = [
-            threading.Thread(target=self._work, name=f"pipeline-worker-{n + 1}", daemon=True)
-            for n in range(workers)
-        ]
+        self._thread = threading.Thread(
+            target=self._work, name="pipeline-worker", daemon=True
+        )
 
     def start(self) -> None:
-        for worker_thread in self._threads:
-            worker_thread.start()
+        self._thread.start()
 
     def stop(self) -> None:
         self._stopping.set()
         self._fail_pending()
-        for _ in self._threads:
-            try:
-                self._queue.put_nowait(None)
-            except Full:
-                break
-        for worker_thread in self._threads:
-            worker_thread.join(timeout=10)
+        try:
+            self._queue.put_nowait(None)
+        except Full:
+            pass
+        self._thread.join(timeout=10)
+        if self._thread.is_alive():
+            logger.warning("request worker did not stop within 10s")
         self._fail_pending()
 
     def _fail_pending(self) -> None:
@@ -414,14 +550,8 @@ class RequestQueue:
             )
             raise QueueFullError("request queue is full") from exc
         if not queued_job.started_event.wait(timeout=self._wait_s):
-            queued_job.cancelled_event.set()
-            queued_job.future.cancel()
-            self._record_queue_event(
-                request_id,
-                "request.cancelled",
-                request,
-                reason="queue_expired",
-                queue_wait_ms=elapsed_ms(enqueued_at),
+            self._cancel_job(
+                queued_job, "queue_expired", queue_wait_ms=elapsed_ms(enqueued_at)
             )
             raise QueueExpiredError("request timed out while queued")
         try:
@@ -429,16 +559,21 @@ class RequestQueue:
         except DeadlineExceeded as exc:
             if queued_job.future.done():
                 raise
-            queued_job.cancelled_event.set()
-            queued_job.future.cancel()
-            self._record_queue_event(
-                request_id,
-                "request.cancelled",
-                request,
-                reason="request_deadline",
-                elapsed_ms=elapsed_ms(enqueued_at),
+            self._cancel_job(
+                queued_job, "request_deadline", elapsed_ms=elapsed_ms(enqueued_at)
             )
             raise RequestDeadlineError("request deadline expired") from exc
+
+    def _cancel_job(self, queued_job: _Job, reason: str, **details: object) -> None:
+        queued_job.cancelled_event.set()
+        queued_job.future.cancel()
+        self._record_queue_event(
+            queued_job.request_id,
+            "request.cancelled",
+            queued_job.request,
+            reason=reason,
+            **details,
+        )
 
     @staticmethod
     def _record_queue_event(
@@ -492,10 +627,7 @@ class RequestQueue:
                     if not queued_job.future.done():
                         queued_job.future.set_result(extract_response)
         finally:
-            with self._workers_lock:
-                self._workers_remaining -= 1
-                last_worker = self._workers_remaining == 0
-            if last_worker and self._on_worker_stop is not None:
+            if self._on_worker_stop is not None:
                 try:
                     self._on_worker_stop()
                 except Exception:

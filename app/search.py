@@ -5,13 +5,14 @@ from typing import Any
 
 import httpx
 
+from app.defaults import SEARCH_TIMEOUT_S
 from app.net import USER_AGENT, shared_client
 from app.timing import elapsed_ms
 
 SEARXNG_URL = os.getenv("SEARXNG_URL", "http://localhost:49731").rstrip("/")
 HEADERS = {"User-Agent": USER_AGENT}
 DEFAULT_PAGENO = 1
-DEFAULT_TIMEOUT_S = 15.0
+DEFAULT_TIMEOUT_S = SEARCH_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
 

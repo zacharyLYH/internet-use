@@ -49,7 +49,7 @@ def e2e_browser(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Browser]:
 
 @contextmanager
 def _running_client(
-    tmp_path: Path, *, fetch_timeout_s: float = 10.0
+    tmp_path: Path, *, fetch_timeout_s: float = 10.0, http_text_enabled: bool = True
 ) -> Iterator[TestClient]:
     keys_file = tmp_path / "api_keys.txt"
     keys_file.write_text(f"# test keys\n{API_KEY}\n", encoding="utf-8")
@@ -70,6 +70,7 @@ def _running_client(
         retry_backoff_s=0.0,
         page_delay_min_s=0.0,
         page_delay_max_s=0.0,
+        http_text_enabled=http_text_enabled,
     )
     try:
         with TestClient(create_app(settings, config)) as test_client:
@@ -316,6 +317,36 @@ def test_openai_sdk_chat_completions_reads_url(
     assert "Article title" in content
     assert completion.usage is not None
     assert completion.usage.total_tokens == 0
+
+
+@pytest.mark.parametrize("template", ["<{url}>", "{url}.", "({url})"])
+def test_chat_urls_survive_chat_decoration(
+    client: TestClient,
+    site: str,
+    monkeypatch: pytest.MonkeyPatch,
+    template: str,
+) -> None:
+    request_queue = cast(RequestQueue, cast(Any, client.app).state.request_queue)
+    captured: dict[str, ExtractRequest] = {}
+
+    def capture(request_id: object, payload: ExtractRequest) -> ExtractResponse:
+        captured["payload"] = payload
+        return ExtractResponse(request_id=str(request_id), outcome="completed")
+
+    monkeypatch.setattr(request_queue, "submit", capture)
+    message = template.format(url=f"{site}/article")
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": message}],
+        },
+        headers=_headers(),
+    )
+
+    assert response.status_code == 200
+    assert captured["payload"].url == f"{site}/article"
+    assert captured["payload"].query is None
 
 
 def test_openai_sdk_chat_completions_reads_query(
@@ -625,6 +656,56 @@ def test_page_that_outlives_its_fetch_budget_still_returns(
     assert fetch["render_state"] == "partial"
     assert "render_timeout" in fetch["warnings"]
     assert _completed(events)["counts"]["failed"] == 0
+
+
+def test_explicit_fetch_budget_overrides_browser_fallback(
+    tmp_path: Path,
+    site: str,
+    e2e_browser: Browser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The request's budget is authoritative; the browser default only fills gaps."""
+    monkeypatch.setattr(e2e_browser, "_total_timeout_s", 0.2)
+    with _running_client(tmp_path, http_text_enabled=False) as scoped_client:
+        response = _post(scoped_client, {"url": f"{site}/slow"})
+
+    assert response.status_code == 200
+    assert "Article title" in _content(response)
+
+
+def test_multi_page_answer_heads_each_page_with_title_and_url(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits = [
+        {"title": "First", "url": "https://example.com/first", "content": "first"},
+        {"title": "Second", "url": "https://example.com/second", "content": "second"},
+    ]
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": hits},
+    )
+
+    def fake_http(url: str, **kwargs: object) -> HttpSuccess:
+        name = url.rsplit("/", 1)[-1]
+        return HttpSuccess(
+            requested_url=url,
+            final_url=url,
+            title=f"{name} page",
+            markdown=f"{name} body",
+            source="http",
+        )
+
+    monkeypatch.setattr("app.orchestrator.extract_http_text", fake_http)
+
+    response = _post(
+        client, {"query": "q", "max_results": 2, "max_pages": 1}
+    )
+
+    assert response.status_code == 200
+    assert _content(response) == (
+        "## first page\nhttps://example.com/first\n\nfirst body\n\n"
+        "## second page\nhttps://example.com/second\n\nsecond body"
+    )
 
 
 def test_inflected_query_terms_still_select_the_result(

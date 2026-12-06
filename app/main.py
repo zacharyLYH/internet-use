@@ -33,7 +33,9 @@ from app.pipeline import (
     ExtractResponse,
     OrchestratorConfig,
     PipelineError,
+    worst_case_seconds,
 )
+from app.text import one_line
 from app.tracer import (
     DEFAULT_TRACE_DB_PATH,
     TraceError,
@@ -41,7 +43,8 @@ from app.tracer import (
     init_tracer,
     write_event,
 )
-from app.urls import is_valid_http_url
+from app.linkfilter import strip_query_filler
+from app.urls import extract_urls, parse_lenient_url
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +57,6 @@ _ENV_OVERRIDES: dict[str, EnvOverride] = {
     "api_keys_file": EnvOverride("API_KEYS_FILE", Path),
     "queue_max_size": EnvOverride("QUEUE_MAX_SIZE", int),
     "queue_wait_s": EnvOverride("QUEUE_WAIT_S", float),
-    "queue_workers": EnvOverride("QUEUE_WORKERS", int),
     "max_request_bytes": EnvOverride("MAX_REQUEST_BYTES", int),
     "max_audio_bytes": EnvOverride("MAX_AUDIO_BYTES", int),
 }
@@ -66,7 +68,6 @@ class AppSettings:
     api_keys_file: Path = Path("data/api_keys.txt")
     queue_max_size: int = 100
     queue_wait_s: float = 30.0
-    queue_workers: int = 4
     max_request_bytes: int = 1_000_000
     max_audio_bytes: int = 25_000_000
 
@@ -75,8 +76,6 @@ class AppSettings:
             raise ValueError("queue_max_size must be >= 1")
         if self.queue_wait_s <= 0:
             raise ValueError("queue_wait_s must be > 0")
-        if self.queue_workers < 1:
-            raise ValueError("queue_workers must be >= 1")
         if self.max_request_bytes < 1:
             raise ValueError("max_request_bytes must be >= 1")
         if self.max_audio_bytes < 1:
@@ -164,6 +163,7 @@ def create_app(
 ) -> FastAPI:
     resolved_settings = app_settings or AppSettings.from_env()
     orchestrator_settings = orchestrator_config or OrchestratorConfig.from_env()
+    _ensure_timeout_budget(resolved_settings, orchestrator_settings)
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -177,7 +177,6 @@ def create_app(
             Orchestrator(orchestrator_settings),
             max_size=resolved_settings.queue_max_size,
             wait_s=resolved_settings.queue_wait_s,
-            workers=resolved_settings.queue_workers,
             request_timeout_s=orchestrator_settings.request_timeout_s,
             on_worker_stop=shutdown_fetcher,
         )
@@ -247,7 +246,6 @@ def create_app(
     def audio_transcriptions(
         request: Request,
         file: UploadFile = File(...),
-        model: str | None = Form(default=None),
         language: str | None = Form(default=None),
         response_format: str | None = Form(default=None),
     ) -> TranscriptionResponse:
@@ -260,6 +258,21 @@ def create_app(
         )
 
     return fastapi_app
+
+
+def _ensure_timeout_budget(
+    app_settings: AppSettings, orchestrator_config: OrchestratorConfig
+) -> None:
+    """A global budget below the stage budgets makes those timeouts unreachable."""
+    budget_s = app_settings.queue_wait_s + worst_case_seconds(
+        ExtractRequest(), orchestrator_config
+    )
+    if budget_s > orchestrator_config.request_timeout_s:
+        raise ValueError(
+            "REQUEST_TIMEOUT_S must cover the queue wait plus the worst-case"
+            f" stage budget ({budget_s:.1f}s), got"
+            f" {orchestrator_config.request_timeout_s:.1f}s"
+        )
 
 
 async def _ingress(
@@ -427,23 +440,45 @@ def _chat_completion(
 
 
 def _rendered_markdown(extract_response: ExtractResponse) -> str:
-    """The page Markdown as one document, in fetch order, untruncated."""
-    return "\n\n".join(
-        extracted_page.markdown
-        for extracted_page in extract_response.pages
-        if extracted_page.markdown
-    )
+    """The page Markdown as one document, in fetch order, untruncated.
+
+    Each page is headed by its title and its final URL, so the pieces of a
+    multi-page answer stay attributable.
+    """
+    sections: list[str] = []
+    for extracted_page in extract_response.pages:
+        if not extracted_page.markdown:
+            continue
+        page_url = extracted_page.final_url or extracted_page.requested_url
+        title = one_line(extracted_page.title) or one_line(page_url) or page_url
+        sections.append(
+            f"## {title}\n{page_url}\n\n{extracted_page.markdown}"
+        )
+    return "\n\n".join(sections)
 
 
 def _extract_request_from_chat(chat_request: ChatCompletionRequest) -> ExtractRequest:
     """Treat a chat message as a URL when it looks like one, else a query.
 
-    The per-request overrides are only passed when the caller set them, so the
+    A message that is not itself a URL but carries one or more (e.g.
+    ``"compare https://a.com and https://b.com"``) is split: every URL becomes
+    a direct fetch target and the leftover text becomes the search query. The
+    per-request overrides are only passed when the caller set them, so the
     defaults stay owned by ExtractRequest.
     """
     message_text = _chat_text(chat_request)
-    field_name = "url" if is_valid_http_url(message_text) else "query"
-    request_fields: dict[str, Any] = {field_name: message_text}
+    message_url = parse_lenient_url(message_text)
+    if message_url is not None:
+        request_fields: dict[str, Any] = {"url": message_url.geturl()}
+    else:
+        extracted_urls, remaining_query = extract_urls(message_text)
+        if not extracted_urls:
+            request_fields = {"query": message_text}
+        else:
+            request_fields = {"urls": extracted_urls}
+            remaining_query = strip_query_filler(remaining_query)
+            if remaining_query:
+                request_fields["query"] = remaining_query
     if chat_request.max_results is not None:
         request_fields["max_results"] = chat_request.max_results
     if chat_request.max_pages is not None:

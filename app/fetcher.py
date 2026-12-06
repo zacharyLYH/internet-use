@@ -7,7 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 from patchright.sync_api import (
@@ -21,6 +21,7 @@ from patchright.sync_api import (
     sync_playwright,
 )
 
+from app.defaults import FETCH_TIMEOUT_S
 from app.net import (
     HTML_CONTENT_TYPES,
     host_allowed,
@@ -88,7 +89,7 @@ PROFILE_DIR = Path(os.getenv("BROWSER_PROFILE_DIR", "data/browser-profile"))
 MAX_HTML_CHARS = int(os.getenv("MAX_HTML_CHARS", "5000000"))
 NAV_TIMEOUT_MS = int(os.getenv("NAV_TIMEOUT_MS", "30000"))
 SETTLE_TIMEOUT_S = float(os.getenv("SETTLE_TIMEOUT_S", "8"))
-TOTAL_TIMEOUT_S = float(os.getenv("TOTAL_TIMEOUT_S", "30"))
+TOTAL_TIMEOUT_S = float(os.getenv("TOTAL_TIMEOUT_S", str(FETCH_TIMEOUT_S)))
 CHALLENGE_WAIT_S = float(os.getenv("CHALLENGE_WAIT_S", "5"))
 # A wall shows a line or two of text; an article about one shows paragraphs.
 CHALLENGE_TEXT_CHARS = 500
@@ -145,9 +146,9 @@ class Browser:
         self, url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         started_at = time.monotonic()
-        time_budget_s = self._total_timeout_s
-        if total_timeout_s is not None:
-            time_budget_s = min(time_budget_s, total_timeout_s)
+        time_budget_s = (
+            self._total_timeout_s if total_timeout_s is None else total_timeout_s
+        )
         return _browser_executor.submit(
             self._fetch_logged, url, started_at, time_budget_s
         ).result()
@@ -248,15 +249,12 @@ class Browser:
                 },
             )
 
-        def count_failed_request(failed_request: Request) -> None:
+        def count_failed_request(_failed_request: Request) -> None:
             nonlocal failed_resource_count
             failed_resource_count += 1
 
         def close_popup(popup_page: Page) -> None:
-            try:
-                popup_page.close()
-            except Error:
-                logger.debug("popup close failed", exc_info=True)
+            _close_quietly(popup_page, "popup")
 
         devtools_session.on("Fetch.requestPaused", allow_or_fail_request)
         devtools_session.send(
@@ -332,16 +330,10 @@ class Browser:
                 warnings=tuple(sorted(page_warnings)),
             )
         finally:
-            try:
-                page.close()
-            except Error:
-                logger.debug("page close failed", exc_info=True)
+            _close_quietly(page, "page")
             for stray_page in list(browser_context.pages):
                 if stray_page is not page:
-                    try:
-                        stray_page.close()
-                    except Error:
-                        logger.debug("stray page close failed", exc_info=True)
+                    _close_quietly(stray_page, "stray page")
 
     def _ensure_context(self) -> BrowserContext:
         if self._browser_context is not None:
@@ -366,10 +358,7 @@ class Browser:
     def _close_context(self) -> None:
         browser_context, self._browser_context = self._browser_context, None
         if browser_context is not None:
-            try:
-                browser_context.close()
-            except Error:
-                logger.debug("browser context close failed", exc_info=True)
+            _close_quietly(browser_context, "browser context")
 
     def _wait_for_challenge(
         self, page: Page, started_at: float, time_budget_s: float
@@ -416,6 +405,18 @@ class Browser:
                 previous_fingerprint, stable_samples = current_fingerprint, 0
             time.sleep(0.25)
         return "timeout"
+
+
+class _Closable(Protocol):
+    def close(self) -> None: ...
+
+
+def _close_quietly(resource: _Closable, label: str) -> None:
+    """Playwright teardown failures are expected and must not mask the outcome."""
+    try:
+        resource.close()
+    except Error:
+        logger.debug("%s close failed", label, exc_info=True)
 
 
 def _failure(requested_url: str, error_code: ErrorCode) -> FetchFailure:

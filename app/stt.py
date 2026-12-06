@@ -16,12 +16,13 @@ from typing import Literal
 
 import httpx
 
+from app.defaults import STT_TIMEOUT_S
 from app.net import shared_client
 from app.timing import elapsed_ms
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "whisper-1"
-DEFAULT_TIMEOUT_S = 300.0
+DEFAULT_TIMEOUT_S = STT_TIMEOUT_S
 
 
 def normalize_base_url(raw_base_url: str) -> str:

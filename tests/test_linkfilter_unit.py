@@ -1,6 +1,10 @@
 import pytest
 
-from app.linkfilter import classify_link, low_value_result_reason
+from app.linkfilter import (
+    classify_link,
+    low_value_result_reason,
+    strip_query_filler,
+)
 
 PAGE = "https://example.com/posts/kafka-retention"
 
@@ -194,3 +198,26 @@ def test_call_to_action_to_useful_url_keeps_the_link() -> None:
 )
 def test_non_http_targets_are_never_kept(target: str) -> None:
     assert classify_link("write to the team", target, PAGE, set()) == "unwrap"
+
+
+def test_strips_leading_and_trailing_filler() -> None:
+    assert strip_query_filler("and summarize the topic please") == (
+        "summarize topic"
+    )
+
+
+def test_strips_niceties_and_pronouns() -> None:
+    assert strip_query_filler("please find my report thanks") == "find report"
+
+
+def test_strips_dangling_joiner_left_by_a_removed_url() -> None:
+    assert strip_query_filler("compare and") == "compare"
+    assert strip_query_filler("and summarize") == "summarize"
+
+
+def test_keeps_internal_words_untouched() -> None:
+    assert strip_query_filler("the quick brown fox") == "quick brown fox"
+
+
+def test_returns_empty_when_only_filler() -> None:
+    assert strip_query_filler("the and or") == ""

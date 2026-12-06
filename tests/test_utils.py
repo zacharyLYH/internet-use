@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from app.fetcher import Browser
+from app.fetcher import Browser, PageSnapshot
 
 ARTICLE_HTML = """<!doctype html><html><head><title>Article</title></head><body>
 <nav>menu</nav><article><h1>Article title</h1>
@@ -113,6 +113,9 @@ class SiteHandler(BaseHTTPRequestHandler):
         elif path == "/hang-before-commit":
             time.sleep(5)
             self._send(STATIC_HTML)
+        elif path == "/slow":
+            time.sleep(0.6)
+            self._send(ARTICLE_HTML)
         else:
             self._send(ARTICLE_HTML)
 
@@ -171,6 +174,30 @@ def headless_browser(
         settle_timeout_s=settle_timeout_s,
         total_timeout_s=total_timeout_s,
         challenge_wait_s=challenge_wait_s,
+    )
+
+
+def search_hit(url: str, title: str = "T") -> dict[str, object]:
+    """A SearXNG-shaped result with equal scores, for pipeline tests."""
+    return {
+        "title": title,
+        "url": url,
+        "content": f"snippet for {title}",
+        "engines": ["test"],
+        "category": "general",
+        "score": 1.0,
+    }
+
+
+def page_snapshot(url: str, html: str = ARTICLE_HTML) -> PageSnapshot:
+    return PageSnapshot(
+        requested_url=url,
+        final_url=url,
+        title="Article",
+        status_code=200,
+        content_type="text/html",
+        raw_page_html=html,
+        render_state="complete",
     )
 
 

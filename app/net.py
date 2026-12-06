@@ -7,7 +7,7 @@ HTTP reader, and the API clients cannot drift apart.
 import ipaddress
 import socket
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal
 from urllib.parse import SplitResult
 
@@ -73,8 +73,8 @@ def host_allowed(
     resolved_addresses = resolve_host(host)
     if not resolved_addresses:
         return True
-    host_is_public = all(
-        ip_allowed(ip_text, allow_private=allow_private) for ip_text in resolved_addresses
+    host_is_public = _all_addresses_allowed(
+        resolved_addresses, allow_private=allow_private
     )
     host_cache[host] = host_is_public
     return host_is_public
@@ -90,9 +90,17 @@ def initial_error(
     resolved_addresses = resolve_host(hostname)
     if not resolved_addresses:
         return "network_error"
-    if all(ip_allowed(ip_text, allow_private=allow_private) for ip_text in resolved_addresses):
+    if _all_addresses_allowed(resolved_addresses, allow_private=allow_private):
         return None
     return "blocked_destination"
+
+
+def _all_addresses_allowed(
+    addresses: Sequence[str], *, allow_private: bool
+) -> bool:
+    return all(
+        ip_allowed(address, allow_private=allow_private) for address in addresses
+    )
 
 
 def resolve_host(host: str) -> list[str]:

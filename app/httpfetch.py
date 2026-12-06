@@ -18,6 +18,7 @@ from urllib.parse import SplitResult, parse_qs, urljoin
 import httpx
 
 from app.cleaner import CleanFailure, clean_to_markdown
+from app.defaults import HTTP_TIMEOUT_S
 from app.net import HTML_CONTENT_TYPES, USER_AGENT, is_public_http_url, shared_client
 from app.text import clip_line, join_facts, one_line, strip_text
 from app.timing import elapsed_ms
@@ -29,7 +30,7 @@ HACKER_NEWS_DOMAINS = ("news.ycombinator.com",)
 REDDIT_URL = "https://www.reddit.com"
 HACKER_NEWS_URL = "https://hacker-news.firebaseio.com/v0"
 
-DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_TIMEOUT_S = HTTP_TIMEOUT_S
 MAX_REDIRECTS = 3
 MAX_COMMENTS = 20
 MAX_COMMENT_CHARS = 1500
@@ -101,7 +102,7 @@ class _PlatformError(Exception):
 
     def __init__(self, code: HttpErrorCode) -> None:
         super().__init__(MESSAGES[code])
-        self.code = code
+        self.code: HttpErrorCode = code
 
 
 def extract_http_text(

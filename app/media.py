@@ -16,13 +16,14 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from app import stt
 from app.deadlines import DeadlineController, DeadlineExceeded
+from app.defaults import MEDIA_MAX_DURATION_S, MEDIA_TIMEOUT_S
 from app.text import one_line, strip_text
 from app.timing import elapsed_ms
 from app.urls import host_matches, parse_http_url
@@ -54,8 +55,8 @@ MEDIA_CAPABLE_TEXT_DOMAINS = frozenset(
 PREFERRED_SUBTITLE_LANGUAGES = ("en", "en-US", "en-GB")
 SUBTITLE_FORMATS = ("json3", "vtt", "srt", "srv3", "ttml")
 MAX_TRANSCRIPT_CHARS = int(os.getenv("MAX_TRANSCRIPT_CHARS", "40000"))
-DEFAULT_MAX_DURATION_S = 1200
-DEFAULT_TIMEOUT_S = 120.0
+DEFAULT_MAX_DURATION_S = MEDIA_MAX_DURATION_S
+DEFAULT_TIMEOUT_S = MEDIA_TIMEOUT_S
 
 TranscriptSource = Literal["subtitles", "stt", "none"]
 TranscriptState = Literal["extracted", "unavailable", "skipped", "failed"]
@@ -289,7 +290,7 @@ def _probe(requested_url: str, timeout_s: float) -> dict[str, Any]:
         "logger": _QuietLogger(),
     }
     try:
-        with YoutubeDL(probe_options) as downloader:
+        with YoutubeDL(cast(Any, probe_options)) as downloader:
             media_info = downloader.extract_info(requested_url, download=False)
     except DownloadError as exc:
         raise MediaError("media_unavailable", _clean_error(exc)) from exc
@@ -299,7 +300,7 @@ def _probe(requested_url: str, timeout_s: float) -> dict[str, Any]:
         ) from exc
     if not isinstance(media_info, dict):
         raise MediaError("media_unavailable", "Media metadata was not available.")
-    return media_info
+    return cast(dict[str, Any], media_info)
 
 
 def _download_audio(requested_url: str, target_directory: Path, timeout_s: float) -> Path:
@@ -317,7 +318,7 @@ def _download_audio(requested_url: str, target_directory: Path, timeout_s: float
         "logger": _QuietLogger(),
     }
     try:
-        with YoutubeDL(download_options) as downloader:
+        with YoutubeDL(cast(Any, download_options)) as downloader:
             downloader.download([requested_url])
     except DownloadError as exc:
         raise MediaError("media_download_failed", _clean_error(exc)) from exc
@@ -389,7 +390,7 @@ def _fetch_subtitle_text(
         "logger": _QuietLogger(),
     }
     try:
-        with YoutubeDL(download_options) as downloader:
+        with YoutubeDL(cast(Any, download_options)) as downloader:
             subtitle_bytes = downloader.urlopen(track_url).read()
     except Exception as exc:
         logger.warning("subtitle download failed error=%s", type(exc).__name__)
@@ -541,13 +542,13 @@ def _host(requested_url: str) -> str | None:
 
 
 class _QuietLogger:
-    def debug(self, message: str) -> None:
+    def debug(self, _message: str) -> None:
         pass
 
-    def info(self, message: str) -> None:
+    def info(self, _message: str) -> None:
         pass
 
-    def warning(self, message: str) -> None:
+    def warning(self, _message: str) -> None:
         pass
 
     def error(self, message: str) -> None:

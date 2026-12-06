@@ -1,6 +1,7 @@
-import os
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any, Literal, Self
 from uuid import UUID
 
@@ -8,6 +9,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app import stt
 from app.cleaner import CleanFailure, CleanOutcome
+from app.defaults import (
+    FETCH_TIMEOUT_S,
+    HTTP_TIMEOUT_S,
+    LLM_FILTER_TIMEOUT_S,
+    MEDIA_MAX_DURATION_S,
+    MEDIA_TIMEOUT_S,
+    REQUEST_TIMEOUT_S,
+    SEARCH_TIMEOUT_S,
+    STT_TIMEOUT_S,
+)
 from app.envconfig import EnvOverride, read_overrides
 from app.fetcher import FetchOutcome, PageSnapshot, RenderState, WarningCode
 from app.httpfetch import HttpFailure, HttpOutcome, HttpSuccess
@@ -21,6 +32,7 @@ from app.media import (
     is_transcribable_url,
 )
 from app.parser import SearchHit, parse_search_response
+from app.ranking import rank_hits
 from app.relevance import (
     RelevanceFailure,
     RelevanceOutcome,
@@ -56,29 +68,41 @@ _ENV_OVERRIDES: dict[str, EnvOverride] = {
     "http_text_enabled": EnvOverride("HTTP_TEXT_ENABLED", lambda raw: raw != "0"),
     "domain_wait_s": EnvOverride("DOMAIN_WAIT_S", float),
     "request_timeout_s": EnvOverride("REQUEST_TIMEOUT_S", float),
+    "fetch_parallelism": EnvOverride("FETCH_PARALLELISM", int),
+    "rank_cat_penalty": EnvOverride("RANK_CAT_PENALTY", float),
+    "rank_host_penalty": EnvOverride("RANK_HOST_PENALTY", float),
+    "rank_engine_alpha": EnvOverride("RANK_ENGINE_ALPHA", float),
+    "rank_recency_halflife_days": EnvOverride("RANK_RECENCY_HALFLIFE_DAYS", float),
+    "rank_recency_beta": EnvOverride("RANK_RECENCY_BETA", float),
 }
 
 
 @dataclass(frozen=True, slots=True)
 class OrchestratorConfig:
-    search_timeout_s: float = 10.0
-    fetch_timeout_s: float = 30.0
+    search_timeout_s: float = SEARCH_TIMEOUT_S
+    fetch_timeout_s: float = FETCH_TIMEOUT_S
     search_retries: int = 2
     fetch_retries: int = 1
     retry_backoff_s: float = 0.25
     page_delay_min_s: float = 0.5
     page_delay_max_s: float = 1.0
     llm_filter_enabled: bool = False
-    llm_filter_timeout_s: float = 10.0
+    llm_filter_timeout_s: float = LLM_FILTER_TIMEOUT_S
     stt_enabled: bool = False
-    stt_timeout_s: float = 300.0
+    stt_timeout_s: float = STT_TIMEOUT_S
     stt_language: str = ""
-    media_timeout_s: float = 120.0
-    media_duration_max_s: int = 1200
-    http_timeout_s: float = 10.0
+    media_timeout_s: float = MEDIA_TIMEOUT_S
+    media_duration_max_s: int = MEDIA_MAX_DURATION_S
+    http_timeout_s: float = HTTP_TIMEOUT_S
     http_text_enabled: bool = True
     domain_wait_s: float = 10.0
-    request_timeout_s: float = 300.0
+    request_timeout_s: float = REQUEST_TIMEOUT_S
+    fetch_parallelism: int = 5
+    rank_cat_penalty: float = 0.15
+    rank_host_penalty: float = 0.25
+    rank_engine_alpha: float = 0.1
+    rank_recency_halflife_days: float = 90.0
+    rank_recency_beta: float = 0.2
 
     def __post_init__(self) -> None:
         positive = {
@@ -97,7 +121,14 @@ class OrchestratorConfig:
             "retry_backoff_s": self.retry_backoff_s,
             "page_delay_min_s": self.page_delay_min_s,
             "page_delay_max_s": self.page_delay_max_s,
+            "rank_cat_penalty": self.rank_cat_penalty,
+            "rank_host_penalty": self.rank_host_penalty,
+            "rank_engine_alpha": self.rank_engine_alpha,
+            "rank_recency_halflife_days": self.rank_recency_halflife_days,
+            "rank_recency_beta": self.rank_recency_beta,
         }
+        if self.fetch_parallelism < 1:
+            raise ValueError("fetch_parallelism must be >= 1")
         for name, configured_value in positive.items():
             if configured_value <= 0:
                 raise ValueError(f"{name} must be > 0")
@@ -126,8 +157,49 @@ class ExtractRequest(BaseModel):
 
     query: str | None = None
     url: str | None = None
+    urls: list[str] = Field(default_factory=list)
     max_results: int = Field(default=5, ge=1, le=20)
     max_pages: int = Field(default=3, ge=1, le=10)
+
+
+def worst_case_seconds(
+    request: ExtractRequest, config: OrchestratorConfig
+) -> float:
+    """Longest the timeout-bounded stages can take for this request shape.
+
+    Search pages run one after another; result pages run in parallel waves of
+    ``fetch_parallelism`` (same-host contention and cleaning can only eat the
+    rest of the request deadline). A request deadline below this budget makes
+    the per-stage timeouts unreachable.
+    """
+    search_seconds = request.max_pages * (
+        config.search_timeout_s * (config.search_retries + 1)
+        + _retry_seconds(config.retry_backoff_s, config.search_retries)
+    )
+    search_seconds += (request.max_pages - 1) * config.page_delay_max_s
+    relevance_seconds = (
+        request.max_pages * config.llm_filter_timeout_s
+        if config.llm_filter_enabled
+        else 0.0
+    )
+
+    # One page can try HTTP, then transcription, then the browser; each network
+    # stage may also wait its turn for the host.
+    page_seconds = config.fetch_timeout_s * (config.fetch_retries + 1)
+    page_seconds += _retry_seconds(config.retry_backoff_s, config.fetch_retries)
+    page_seconds += 3 * config.domain_wait_s
+    if config.http_text_enabled:
+        page_seconds += config.http_timeout_s
+    if config.stt_enabled:
+        page_seconds += config.media_timeout_s
+
+    waves = math.ceil(request.max_results / config.fetch_parallelism)
+    fetch_seconds = waves * (page_seconds + config.page_delay_max_s)
+    return search_seconds + relevance_seconds + fetch_seconds
+
+
+def _retry_seconds(backoff_s: float, retries: int) -> float:
+    return backoff_s * retries * (retries + 1) / 2
 
 
 class PageError(BaseModel):
@@ -215,6 +287,17 @@ class FetchPage:
 
 
 @dataclass(frozen=True, slots=True)
+class FetchTarget:
+    url: str
+    ordinal: int
+
+
+@dataclass(frozen=True, slots=True)
+class FetchBatch:
+    targets: tuple[FetchTarget, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class CleanPage:
     snapshot: PageSnapshot
     ordinal: int
@@ -256,7 +339,13 @@ class Fail:
 
 
 ExecutableAction = (
-    SearchPage | FetchPage | CleanPage | FilterHits | TranscribeMedia | HttpText
+    SearchPage
+    | FetchPage
+    | FetchBatch
+    | CleanPage
+    | FilterHits
+    | TranscribeMedia
+    | HttpText
 )
 Action = ExecutableAction | Pause | Finish | Fail
 
@@ -274,22 +363,41 @@ def start_pipeline(
     config: OrchestratorConfig | None = None,
 ) -> Transition:
     query_text = (request.query or "").strip()
-    url_text = (request.url or "").strip()
-    if bool(query_text) == bool(url_text):
+    seed_urls = _seed_urls(request)
+    if not query_text and not seed_urls:
         raise PipelineError(
             "invalid_request",
-            "Exactly one of query or url is required.",
+            "One of query or url is required.",
             400,
         )
+    invalid_url = next(
+        (url for url in seed_urls if not is_valid_http_url(url)), None
+    )
+    if invalid_url is not None:
+        invalid_url_error = PipelineError(
+            "invalid_request",
+            "url must be an absolute http(s) URL without credentials.",
+            400,
+        )
+        empty_state = PipelineState(
+            request_id=request_id,
+            request=request,
+            mode="url" if not query_text else "query",
+        )
+        return Transition(empty_state, Fail(invalid_url_error), ())
 
+    # Seed urls alongside a query are direct-fetch targets: search runs on the
+    # query and the seeds are fetched in the same batch as the search hits.
     mode: Mode = "query" if query_text else "url"
     trace_details: dict[str, object] = {"mode": mode}
     if mode == "query":
         trace_details["query"] = query_text[:500]
         trace_details["max_results"] = request.max_results
         trace_details["max_pages"] = request.max_pages
+        if seed_urls:
+            trace_details["seed_urls"] = seed_urls[:20]
     else:
-        trace_details["url"] = url_text[:2000]
+        trace_details["url"] = seed_urls[0][:2000]
     start_events = (request_event("started", **trace_details),)
     media_enabled = config is not None and config.stt_enabled
     http_text_enabled = config is not None and config.http_text_enabled
@@ -303,14 +411,13 @@ def start_pipeline(
 
     if mode == "query":
         return Transition(initial_state, SearchPage(page=1, attempt=1), start_events)
-    if not is_valid_http_url(url_text):
-        invalid_url_error = PipelineError(
-            "invalid_request",
-            "url must be an absolute http(s) URL without credentials.",
-            400,
-        )
-        return Transition(initial_state, Fail(invalid_url_error), start_events)
-    return Transition(initial_state, _next_action(initial_state, url_text, 1), start_events)
+    return Transition(
+        initial_state,
+        FetchBatch(
+            tuple(FetchTarget(url, ordinal) for ordinal, url in enumerate(seed_urls, 1))
+        ),
+        start_events,
+    )
 
 
 def search_succeeded(
@@ -385,26 +492,23 @@ def search_succeeded(
         | {_dedupe_key(candidate_hit) for candidate_hit in added_hits},
         searched_pages=action.page,
     )
-    return Transition(
-        next_state,
-        _next_after_search(
-            next_state, action, added_hits, config, search_had_results=bool(parsed_hits)
-        ),
-        tuple(events),
+    next_state, next_action = _next_after_search(
+        next_state, action, added_hits, config, search_had_results=bool(parsed_hits)
     )
+    return Transition(next_state, next_action, tuple(events))
 
 
 def _merge_hits(
     state: PipelineState, candidate_hits: Sequence[SearchHit]
 ) -> tuple[list[SearchHit], list[SearchHit]]:
-    """Append unseen candidates up to max_results; return (all hits, new hits)."""
-    result_limit = state.request.max_results
+    """Append unseen candidates; return (all hits, new hits).
+
+    No cap here: ranking below needs the whole pool to choose from.
+    """
     merged_hits = list(state.hits)
     seen_keys = set(state.seen_urls)
     added_hits: list[SearchHit] = []
     for candidate_hit in candidate_hits:
-        if len(merged_hits) >= result_limit:
-            break
         dedupe_key = _dedupe_key(candidate_hit)
         if dedupe_key in seen_keys:
             continue
@@ -421,22 +525,39 @@ def _dedupe_key(candidate_hit: SearchHit) -> str:
 
 def _next_after_search(
     state: PipelineState,
-    action: SearchPage,
+    search_action: SearchPage,
     added_hits: Sequence[SearchHit],
     config: OrchestratorConfig,
     *,
     search_had_results: bool,
-) -> Action:
-    """Page again for more results, filter what we have, or start fetching."""
-    wanted_results = state.request.max_results
-    wants_more = len(state.hits) < wanted_results and action.page < state.request.max_pages
+) -> tuple[PipelineState, Action]:
+    """Page again for more results, or rank the pool and move on to filtering."""
+    wants_more = (
+        len(state.hits) < state.request.max_results
+        and search_action.page < state.request.max_pages
+    )
     if wants_more and (added_hits or search_had_results):
-        return Pause(SearchPage(page=action.page + 1, attempt=1), kind="page")
-    if not added_hits:
-        return _next_fetch(state)
-    if config.llm_filter_enabled and len(state.hits) > 1:
-        return FilterHits()
-    return _next_fetch(state)
+        return state, Pause(
+            SearchPage(page=search_action.page + 1, attempt=1), kind="page"
+        )
+    ranked_state = _rank_and_cap(state, config)
+    if config.llm_filter_enabled and len(ranked_state.hits) > 1:
+        return ranked_state, FilterHits()
+    return ranked_state, _next_fetch(ranked_state)
+
+
+def _rank_and_cap(state: PipelineState, config: OrchestratorConfig) -> PipelineState:
+    """Order the whole deduped pool, then keep the first max_results."""
+    ranked_hits = rank_hits(
+        state.hits,
+        now=datetime.now(timezone.utc),
+        cat_penalty=config.rank_cat_penalty,
+        host_penalty=config.rank_host_penalty,
+        engine_alpha=config.rank_engine_alpha,
+        recency_halflife_days=config.rank_recency_halflife_days,
+        recency_beta=config.rank_recency_beta,
+    )
+    return replace(state, hits=tuple(ranked_hits[: state.request.max_results]))
 
 
 def search_failed(
@@ -501,13 +622,19 @@ def fetch_finished(
         pause_action = Pause(retry_action, kind="retry", attempt=action.attempt)
         return Transition(state, pause_action, tuple(stage_events))
 
-    extracted_page = ExtractedPage(
-        requested_url=fetch_outcome.requested_url,
-        warnings=list(fetch_outcome.warnings),
-        extraction_state="failed",
-        error=PageError(code=fetch_outcome.error_code, message=fetch_outcome.message),
+    return _finish_page(
+        state,
+        failed_page(fetch_outcome.requested_url, fetch_outcome.error_code, fetch_outcome.message),
+        tuple(stage_events),
     )
-    return _finish_page(state, extracted_page, tuple(stage_events))
+
+
+def failed_page(requested_url: str, error_code: str, message: str) -> ExtractedPage:
+    return ExtractedPage(
+        requested_url=requested_url,
+        extraction_state="failed",
+        error=PageError(code=error_code, message=message),
+    )
 
 
 def clean_finished(
@@ -835,19 +962,54 @@ def build_response(state: PipelineState) -> ExtractResponse:
     )
 
 
-def _next_fetch(
-    state: PipelineState,
-) -> FetchPage | TranscribeMedia | HttpText | Finish:
-    """Next page to fetch, capped at max_results."""
+def _seed_urls(request: ExtractRequest) -> list[str]:
+    """Direct-fetch targets: the single ``url`` plus any ``urls``, deduped."""
+    seeds: list[str] = []
+    single_url = (request.url or "").strip()
+    if single_url:
+        seeds.append(single_url)
+    for candidate in request.urls:
+        stripped = candidate.strip()
+        if stripped and stripped not in seeds:
+            seeds.append(stripped)
+    return seeds
+
+
+def _next_fetch(state: PipelineState) -> FetchBatch | Finish:
+    """Every remaining hit as one concurrent batch, capped at max_results.
+
+    Direct-fetch seed urls lead the batch, then the search hits follow in rank
+    order. Seeds share the batch's deadlines, per-host locks, and page cap.
+    """
     if state.mode == "url":
         return Finish()
-    if state.next_hit >= min(len(state.hits), state.request.max_results):
+    targets: list[FetchTarget] = [
+        FetchTarget(url, ordinal)
+        for ordinal, url in enumerate(_seed_urls(state.request), 1)
+    ]
+    wanted_hits = state.hits[state.next_hit : min(len(state.hits), state.request.max_results)]
+    for hit in wanted_hits:
+        targets.append(FetchTarget(hit["url"], len(targets) + 1))
+    if not targets:
         return Finish()
-    next_hit_record = state.hits[state.next_hit]
-    return _next_action(state, next_hit_record["url"], state.next_hit + 1)
+    return FetchBatch(tuple(targets))
 
 
-def _next_action(
+def batch_finished(
+    state: PipelineState,
+    pages: Sequence[ExtractedPage],
+    events: tuple[TraceEvent, ...] = (),
+) -> Transition:
+    """Record a batch's pages, already ordered by ordinal."""
+    next_hit = min(len(state.hits), state.request.max_results)
+    return Transition(
+        replace(state, pages=state.pages + tuple(pages), next_hit=next_hit),
+        Finish(),
+        events,
+    )
+
+
+def next_page_action(
     state: PipelineState, requested_url: str, ordinal: int
 ) -> HttpText | TranscribeMedia | FetchPage:
     """Media-only hosts go straight to yt-dlp; everything else gets curl first."""
@@ -875,13 +1037,10 @@ def _browse(requested_url: str, ordinal: int) -> FetchPage:
 def _finish_page(
     state: PipelineState, extracted_page: ExtractedPage, stage_events: tuple[TraceEvent, ...]
 ) -> Transition:
-    """Record a finished page and move on to the next hit."""
-    updated_state = replace(
-        state,
-        pages=state.pages + (extracted_page,),
-        next_hit=state.next_hit + 1,
+    """Record a finished page. The enclosing batch owns what comes next."""
+    return Transition(
+        replace(state, pages=state.pages + (extracted_page,)), Finish(), stage_events
     )
-    return Transition(updated_state, _next_fetch(updated_state), stage_events)
 
 
 def _hit_details(search_hits: Sequence[SearchHit]) -> list[dict[str, object]]:

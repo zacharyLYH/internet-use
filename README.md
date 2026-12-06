@@ -45,8 +45,8 @@ Everything is an environment variable with a default, so an empty environment wo
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `QUEUE_WORKERS` | `4` | How many requests run at once. |
-| `REQUEST_TIMEOUT_S` | `300` | Budget for a whole request, queue wait included. |
+| `FETCH_PARALLELISM` | `5` | How many pages of one request are fetched at once. |
+| `REQUEST_TIMEOUT_S` | `420` | Budget for a whole request, queue wait included; startup rejects a value below the stage budgets. |
 | `DOMAIN_WAIT_S` | `10` | How long a request waits for a busy host before failing. |
 | `SEARXNG_URL` | `http://localhost:49731` | Where SearXNG listens. |
 | `TRACE_DB_PATH` | `data/traces.sqlite3` | Trace database location. |

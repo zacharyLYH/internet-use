@@ -21,13 +21,12 @@ LinkVerdict = Literal["keep", "unwrap", "drop"]
 
 NOISY_HOSTS = frozenset(
     {
-        # Login and consent walls: no article behind them.
         "accounts.google.com",
         "challenges.cloudflare.com",
         "consent.google.com",
         "consent.yahoo.com",
         "guce.yahoo.com",
-        # Ad networks and affiliate redirectors.
+
         "adform.net",
         "adnxs.com",
         "adroll.com",
@@ -57,7 +56,7 @@ NOISY_HOSTS = frozenset(
         "taboola.com",
         "tkqlhce.com",
         "viglink.com",
-        # Analytics and tag managers: never the point of a result.
+
         "amplitude.com",
         "google-analytics.com",
         "googletagmanager.com",
@@ -66,7 +65,7 @@ NOISY_HOSTS = frozenset(
         "newrelic.com",
         "segment.io",
         "sentry.io",
-        # Shorteners and redirectors: the destination is hidden.
+
         "bit.ly",
         "buff.ly",
         "cutt.ly",
@@ -82,12 +81,12 @@ NOISY_HOSTS = frozenset(
         "tiny.cc",
         "tinyurl.com",
         "v.gd",
-        # Caches, translators, and paywall proxies.
+
         "12ft.io",
         "translate.google.com",
         "translate.goog",
         "webcache.googleusercontent.com",
-        # File hosts: nothing to extract.
+
         "4shared.com",
         "mediafire.com",
         "mega.nz",
@@ -119,11 +118,47 @@ AUTH_SNIPPET = re.compile(
     re.IGNORECASE,
 )
 QUERY_STOP_WORDS = frozenset(
-    "a an and are as at be by for from in into is it of on or the to was were with"
-    .split()
+    """
+    a an the
+    and or but nor so yet as if then than that this these those
+    at by for from in into of on to with about above across after against
+    along among around before behind below beneath beside between beyond
+    during except inside near off onto out over past since through toward
+    under until up upon via within without per vs versus
+    am is are was were be been being
+    i me my mine myself we us our ours ourselves
+    you your yours yourself yourselves
+    he him his she her hers it its they them their theirs
+    who whom whose what which
+    can could would should will shall may might must do does did
+    have has had having
+    please kindly pls plz thanks thank thankyou
+    hi hello hey dear regards cheers sorry pardon excuse
+    want wants wanted need needs needed like liked wish hope
+    """.split()
 )
 # Long enough to keep distinct words apart, short enough to join inflections.
 STEM_CHARS = 6
+
+
+def strip_query_filler(query: str) -> str:
+    """Drop filler words (articles, conjunctions, pronouns, niceties) from a query.
+
+    Cutting a URL out of a message leaves scaffolding like ``"please find my
+    report thanks"``; search engines ignore these, so remove filler tokens and
+    collapse the rest. Only applied to the leftover of a URL split, never to a
+    query the caller typed in full, so natural phrases are left intact.
+    """
+    kept = [
+        token
+        for token in query.split()
+        if _unpunctuated(token) not in QUERY_STOP_WORDS
+    ]
+    return " ".join(kept).strip()
+
+
+def _unpunctuated(token: str) -> str:
+    return token.strip(".,;:!?'\"").lower()
 
 
 def low_value_result_reason(

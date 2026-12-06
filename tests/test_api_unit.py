@@ -9,7 +9,7 @@ import app.stt as stt
 from app.fetcher import PageSnapshot
 from app.main import AppSettings, create_app
 from app.pipeline import OrchestratorConfig
-from tests.test_utils import ARTICLE_HTML, EMPTY_HTML
+from tests.test_utils import EMPTY_HTML, page_snapshot
 
 API_KEY = "test-api-key"
 
@@ -45,18 +45,6 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
 
 def headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"}
-
-
-def snapshot(url: str, html: str = ARTICLE_HTML) -> PageSnapshot:
-    return PageSnapshot(
-        requested_url=url,
-        final_url=url,
-        title="Article",
-        status_code=200,
-        content_type="text/html",
-        raw_page_html=html,
-        render_state="complete",
-    )
 
 
 def configure_stt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,7 +83,7 @@ def test_chat_scrapes_a_direct_url(
         url: str, *, total_timeout_s: float | None = None
     ) -> PageSnapshot:
         calls.append(url)
-        return snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
 
@@ -288,7 +276,7 @@ def test_chat_returns_the_openai_envelope(
 ) -> None:
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
 
     response = chat(client, "https://example.com/article")
@@ -326,7 +314,7 @@ def test_chat_defaults_the_model(
 ) -> None:
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
 
     response = client.post(
@@ -348,7 +336,7 @@ def test_chat_empty_extraction_is_an_empty_answer(
 ) -> None:
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: snapshot(url, EMPTY_HTML),
+        lambda url, *, total_timeout_s=None: page_snapshot(url, EMPTY_HTML),
     )
 
     response = chat(client, "https://example.com/empty")
@@ -392,7 +380,7 @@ def test_chat_joins_pages_in_fetch_order(
             f"<p>{marker} more body text that should survive extraction.</p>"
             "</article></body></html>"
         )
-        return snapshot(url, html)
+        return page_snapshot(url, html)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
 
@@ -402,9 +390,62 @@ def test_chat_joins_pages_in_fetch_order(
     body = response.json()
     content = body["choices"][0]["message"]["content"]
     assert content.index("First title") < content.index("Second title")
-    # Both pages are present whole; the last page is not truncated.
     assert "First more body text that should survive extraction." in content
     assert "Second more body text that should survive extraction." in content
+
+
+def test_chat_splits_an_embedded_url_from_the_query(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits = [
+        {
+            "title": "Summarize",
+            "url": "https://example.com/hit",
+            "content": "summarize",
+        }
+    ]
+    searched: list[str] = []
+
+    def fake_search(query: str, *, pageno: int = 1, timeout_s: float = 0.0) -> Any:
+        searched.append(query)
+        return {"results": hits}
+
+    fetched: list[str] = []
+
+    def fake_fetch(url: str, *, total_timeout_s: float | None = None) -> Any:
+        fetched.append(url)
+        marker = "Seed" if "seed" in url else "Hit"
+        html = (
+            f"<html><head><title>{marker}</title></head><body><article>"
+            f"<h1>{marker} title</h1>"
+            f"<p>{marker} first substantive paragraph about the topic"
+            " and its details.</p>"
+            f"<p>{marker} second substantive paragraph with additional"
+            " information.</p>"
+            f"<h2>{marker} details</h2>"
+            f"<p>{marker} more body text that should survive extraction.</p>"
+            "</article></body></html>"
+        )
+        return page_snapshot(url, html)
+
+    monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = chat(
+        client,
+        "summarize https://example.com/seed https://example.com/seed2 please",
+        max_pages=1,
+        max_results=2,
+    )
+
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert searched == ["summarize"]
+    assert "https://example.com/seed" in fetched
+    assert "https://example.com/seed2" in fetched
+    assert "https://example.com/hit" in fetched
+    assert content.index("Seed title") < content.index("Hit title")
+    assert "Seed more body text that should survive extraction." in content
 
 
 def test_validation_error_carries_the_openai_type(client: TestClient) -> None:

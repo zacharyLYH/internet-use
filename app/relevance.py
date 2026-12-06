@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
+from app.defaults import LLM_FILTER_TIMEOUT_S
 from app.net import shared_client
 from app.parser import SearchHit
 from app.text import one_line
@@ -18,7 +19,7 @@ DEFAULT_MODEL = "gpt-4o-mini"
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", DEFAULT_MODEL)
-DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_TIMEOUT_S = LLM_FILTER_TIMEOUT_S
 MAX_SNIPPET_CHARS = 400
 MAX_TOKENS = 1500
 MAX_CANDIDATES = 20

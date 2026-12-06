@@ -1,0 +1,10 @@
+"""Shared defaults, so a transport and its config cannot drift apart."""
+
+SEARCH_TIMEOUT_S = 10.0
+FETCH_TIMEOUT_S = 30.0
+HTTP_TIMEOUT_S = 10.0
+MEDIA_TIMEOUT_S = 120.0
+MEDIA_MAX_DURATION_S = 1200
+LLM_FILTER_TIMEOUT_S = 10.0
+STT_TIMEOUT_S = 300.0
+REQUEST_TIMEOUT_S = 420.0

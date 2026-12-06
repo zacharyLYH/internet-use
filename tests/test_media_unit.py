@@ -23,13 +23,17 @@ from app.media import (
 )
 from app.orchestrator import Orchestrator
 from app.pipeline import (
+    ExecutableAction,
     ExtractRequest,
+    FetchBatch,
     FetchPage,
     Finish,
     OrchestratorConfig,
     TranscribeMedia,
+    Transition,
     build_response,
     media_finished,
+    next_page_action,
     start_pipeline,
 )
 from app.tracer import close_tracer, init_tracer
@@ -397,13 +401,21 @@ def test_subtitle_track_prefers_language_then_manual() -> None:
     assert _subtitle_track(info_dict, "de") == ("manual-de", "vtt")
 
 
+def _page_action(transition: Transition) -> ExecutableAction:
+    """A URL request is a batch of one; expand it to the first page's action."""
+    assert isinstance(transition.action, FetchBatch)
+    target = transition.action.targets[0]
+    return next_page_action(transition.state, target.url, target.ordinal)
+
+
 def test_media_url_routes_to_transcription_when_stt_enabled() -> None:
     transition = start_pipeline(
         uuid4(), ExtractRequest(url=URL), config(stt_enabled=True)
     )
 
-    assert isinstance(transition.action, TranscribeMedia)
-    assert transition.action.url == URL
+    page_action = _page_action(transition)
+    assert isinstance(page_action, TranscribeMedia)
+    assert page_action.url == URL
 
 
 def test_media_url_scrapes_when_stt_disabled() -> None:
@@ -411,7 +423,7 @@ def test_media_url_scrapes_when_stt_disabled() -> None:
         uuid4(), ExtractRequest(url=URL), config(stt_enabled=False)
     )
 
-    assert isinstance(transition.action, FetchPage)
+    assert isinstance(_page_action(transition), FetchPage)
 
 
 def test_media_finished_builds_markdown_and_counts() -> None:

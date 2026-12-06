@@ -1,6 +1,6 @@
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 from uuid import UUID, uuid4
@@ -10,7 +10,7 @@ import pytest
 from app.deadlines import DeadlineController
 from app.domain_map import DomainMap
 from app.cleaner import CleanFailure
-from app.fetcher import FetchFailure, FetchOutcome, PageSnapshot
+from app.fetcher import FetchFailure, FetchOutcome
 from app.orchestrator import (
     Orchestrator,
     QueueExpiredError,
@@ -27,12 +27,7 @@ from app.pipeline import (
 )
 from app.relevance import RelevanceFailure, RelevanceSelection
 from app.search import SearchError
-from app.tracer import close_tracer, init_tracer
-from tests.test_utils import (
-    ARTICLE_HTML,
-    read_trace_events,
-    remove_sqlite_database,
-)
+from tests.test_utils import page_snapshot, read_trace_events, search_hit
 
 
 def _config(**overrides: object) -> OrchestratorConfig:
@@ -50,49 +45,14 @@ def _config(**overrides: object) -> OrchestratorConfig:
     return OrchestratorConfig(**values)  # type: ignore[arg-type]
 
 
-def _hit(url: str, title: str) -> dict[str, object]:
-    return {
-        "title": title,
-        "url": url,
-        "content": f"snippet for {title}",
-        "engines": ["test"],
-        "category": "general",
-        "score": 1.0,
-    }
-
-
-def _snapshot(url: str, html: str = ARTICLE_HTML) -> PageSnapshot:
-    return PageSnapshot(
-        requested_url=url,
-        final_url=url,
-        title="Article",
-        status_code=200,
-        content_type="text/html",
-        raw_page_html=html,
-        render_state="complete",
-    )
-
-
-@pytest.fixture
-def trace_db(tmp_path: Path) -> Iterator[Path]:
-    close_tracer()
-    path = tmp_path / "traces.sqlite3"
-    init_tracer(path)
-    try:
-        yield path
-    finally:
-        close_tracer()
-        remove_sqlite_database(path)
-
-
 def test_query_paginates_dedupes_and_cleans(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     search_calls: list[tuple[str, int, float]] = []
     fetch_calls: list[tuple[str, float | None]] = []
     pages = {
-        1: [_hit("https://example.com/a", "A")],
-        2: [_hit("https://example.com/a", "A"), _hit("https://example.com/b", "B")],
+        1: [search_hit("https://example.com/a", "A")],
+        2: [search_hit("https://example.com/a", "A"), search_hit("https://example.com/b", "B")],
     }
 
     def fake_search(
@@ -105,7 +65,7 @@ def test_query_paginates_dedupes_and_cleans(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append((url, total_timeout_s))
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
@@ -141,10 +101,10 @@ def test_query_paginates_dedupes_and_cleans(
         "normalization.started",
         "normalization.completed",
         "fetch.started",
+        "fetch.started",
         "fetch.completed",
         "extraction.started",
         "extraction.completed",
-        "fetch.started",
         "fetch.completed",
         "extraction.started",
         "extraction.completed",
@@ -162,7 +122,7 @@ def test_metadata_filter_drops_auth_page_before_relevance_or_fetch(
         "app.orchestrator.fetch_search_response",
         lambda query, *, pageno=1, timeout_s=0.0: {
             "results": [
-                _hit("https://example.org/start", "Sign in - Example")
+                search_hit("https://example.org/start", "Sign in - Example")
             ]
         },
     )
@@ -195,14 +155,14 @@ def test_filtered_search_page_backfills_from_next_page(
     ) -> dict[str, object]:
         attempts.append(pageno)
         title = "Sign in" if pageno == 1 else "FLOPs compute report"
-        return {"results": [_hit(f"https://example.org/page-{pageno}", title)]}
+        return {"results": [search_hit(f"https://example.org/page-{pageno}", title)]}
 
     monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
     fetched: list[str] = []
 
     def fake_fetch(url: str, *, total_timeout_s: float | None = None) -> FetchOutcome:
         fetched.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     response = Orchestrator(_config()).run(
@@ -224,12 +184,12 @@ def test_search_retries_retryable_failure(
         attempts.append(pageno)
         if len(attempts) < 3:
             raise SearchError("temporary", retryable=True)
-        return {"results": [_hit("https://example.com/a", "A")]}
+        return {"results": [search_hit("https://example.com/a", "A")]}
 
     monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: _snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
 
     request_id = uuid4()
@@ -309,7 +269,7 @@ def test_fetch_retries_retryable_failure(
 ) -> None:
     outcomes: list[FetchOutcome] = [
         FetchFailure("https://example.com/a", "network_error", "Page could not be reached."),
-        _snapshot("https://example.com/a"),
+        page_snapshot("https://example.com/a"),
     ]
     attempts: list[str] = []
 
@@ -370,7 +330,7 @@ def test_clean_failure_is_reported(
 ) -> None:
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: _snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
     monkeypatch.setattr(
         "app.orchestrator.clean_to_markdown",
@@ -427,9 +387,7 @@ def test_invalid_request_is_rejected_before_work(
 
     request_id = uuid4()
     with pytest.raises(PipelineError) as raised:
-        Orchestrator(_config()).run(
-            request_id, ExtractRequest(query="q", url="https://example.com/a")
-        )
+        Orchestrator(_config()).run(request_id, ExtractRequest())
 
     assert raised.value.status_code == 400
     assert read_trace_events(trace_db, request_id) == []
@@ -449,6 +407,31 @@ class _SlowOrchestrator:
         return ExtractResponse(request_id=str(request_id), outcome="completed")
 
 
+def test_global_deadline_truncates_an_oversized_stage_budget(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def slow_search(
+        query: str, *, pageno: int = 1, timeout_s: float = 0.0
+    ) -> dict[str, object]:
+        time.sleep(0.3)
+        return {"results": []}
+
+    monkeypatch.setattr("app.orchestrator.fetch_search_response", slow_search)
+
+    request_id = uuid4()
+    started_at = time.monotonic()
+    with pytest.raises(PipelineError) as raised:
+        Orchestrator(_config(search_timeout_s=5.0, request_timeout_s=0.1)).run(
+            request_id, ExtractRequest(query="q", max_results=1, max_pages=1)
+        )
+
+    assert raised.value.code == "request_timeout"
+    assert time.monotonic() - started_at < 1.0
+    assert [event for event, _ in read_trace_events(trace_db, request_id)][-1] == (
+        "request.failed"
+    )
+
+
 def test_domain_map_normalizes_host_and_separates_other_hosts() -> None:
     domains = DomainMap()
     name, first = domains.lock_for("https://www.example.com/a")
@@ -461,12 +444,12 @@ def test_domain_map_normalizes_host_and_separates_other_hosts() -> None:
     assert other is not first
 
 
-def test_queue_runs_jobs_on_multiple_workers(trace_db: Path) -> None:
+def test_queue_runs_one_request_at_a_time(trace_db: Path) -> None:
     active = 0
     maximum = 0
     lock = threading.Lock()
 
-    class ConcurrentOrchestrator:
+    class SerialOrchestrator:
         def run(
             self,
             request_id: UUID,
@@ -483,10 +466,7 @@ def test_queue_runs_jobs_on_multiple_workers(trace_db: Path) -> None:
             return ExtractResponse(request_id=str(request_id), outcome="completed")
 
     request_queue = RequestQueue(
-        cast(Orchestrator, ConcurrentOrchestrator()),
-        max_size=2,
-        wait_s=2.0,
-        workers=2,
+        cast(Orchestrator, SerialOrchestrator()), max_size=2, wait_s=5.0
     )
     request_queue.start()
     results: list[ExtractResponse] = []
@@ -503,17 +483,17 @@ def test_queue_runs_jobs_on_multiple_workers(trace_db: Path) -> None:
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=3)
+        thread.join(timeout=5)
     request_queue.stop()
 
     assert all(not thread.is_alive() for thread in threads)
     assert len(results) == 2
-    assert maximum == 2
+    assert maximum == 1
 
 
 def test_queue_expiry_cancels_waiting_request(trace_db: Path) -> None:
     request_queue = RequestQueue(
-        cast(Orchestrator, _SlowOrchestrator()), max_size=2, wait_s=0.15, workers=1
+        cast(Orchestrator, _SlowOrchestrator()), max_size=2, wait_s=0.15
     )
     request_queue.start()
     first_result: list[ExtractResponse] = []
@@ -554,7 +534,6 @@ def test_queue_full_is_reported(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.5)),
         max_size=1,
         wait_s=2.0,
-        workers=1,
     )
     request_queue.start()
     results: list[ExtractResponse] = []
@@ -591,7 +570,6 @@ def test_queue_runs_worker_shutdown_callback(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.0)),
         max_size=1,
         wait_s=1.0,
-        workers=1,
         on_worker_stop=lambda: called.append(True),
     )
     request_queue.start()
@@ -606,7 +584,6 @@ def test_queue_stop_rejects_and_traces_queued_requests(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.4)),
         max_size=4,
         wait_s=5.0,
-        workers=1,
     )
     request_queue.start()
     first_id, queued_id = uuid4(), uuid4()
@@ -656,7 +633,6 @@ def test_active_job_waits_past_queue_deadline(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.3)),
         max_size=1,
         wait_s=0.1,
-        workers=1,
     )
     request_queue.start()
     try:
@@ -675,7 +651,6 @@ def test_request_deadline_is_traced(trace_db: Path) -> None:
         cast(Orchestrator, _SlowOrchestrator(delay_s=0.3)),
         max_size=1,
         wait_s=1.0,
-        workers=1,
         request_timeout_s=0.1,
     )
     request_queue.start()
@@ -698,10 +673,10 @@ def test_search_pages_dedupe_equivalent_urls(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pages = {
-        1: [_hit("https://example.com/a", "A")],
+        1: [search_hit("https://example.com/a", "A")],
         2: [
-            _hit("https://example.com/a/", "A again"),
-            _hit("https://example.com/b", "B"),
+            search_hit("https://example.com/a/", "A again"),
+            search_hit("https://example.com/b", "B"),
         ],
     }
     monkeypatch.setattr(
@@ -714,7 +689,7 @@ def test_search_pages_dedupe_equivalent_urls(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
 
@@ -777,14 +752,14 @@ def test_pagination_respects_max_pages(
         attempts.append(pageno)
         return {
             "results": [
-                _hit(f"https://example.com/{pageno}", f"Page {pageno}")
+                search_hit(f"https://example.com/{pageno}", f"Page {pageno}")
             ]
         }
 
     monkeypatch.setattr("app.orchestrator.fetch_search_response", fake_search)
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: _snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
 
     response = Orchestrator(_config()).run(
@@ -862,9 +837,9 @@ def test_llm_filter_drops_irrelevant_hits(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hits = [
-        _hit("https://example.com/a", "A"),
-        _hit("https://example.com/b", "B"),
-        _hit("https://example.com/c", "C"),
+        search_hit("https://example.com/a", "A"),
+        search_hit("https://example.com/b", "B"),
+        search_hit("https://example.com/c", "C"),
     ]
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
@@ -876,7 +851,7 @@ def test_llm_filter_drops_irrelevant_hits(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     seen: dict[str, object] = {}
@@ -939,12 +914,12 @@ def test_llm_filter_drops_irrelevant_hits(
     }
 
 
-def test_llm_filter_failure_keeps_every_hit(
+def test_llm_filter_failure_keeps_everysearch_hit(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hits = [
-        _hit("https://example.com/a", "A"),
-        _hit("https://example.com/b", "B"),
+        search_hit("https://example.com/a", "A"),
+        search_hit("https://example.com/b", "B"),
     ]
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
@@ -956,7 +931,7 @@ def test_llm_filter_failure_keeps_every_hit(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     monkeypatch.setattr(
@@ -985,12 +960,12 @@ def test_llm_filter_failure_keeps_every_hit(
     }
 
 
-def test_llm_filter_without_strict_schema_keeps_every_hit(
+def test_llm_filter_without_strict_schema_keeps_everysearch_hit(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hits = [
-        _hit("https://example.com/a", "A"),
-        _hit("https://example.com/b", "B"),
+        search_hit("https://example.com/a", "A"),
+        search_hit("https://example.com/b", "B"),
     ]
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
@@ -1002,7 +977,7 @@ def test_llm_filter_without_strict_schema_keeps_every_hit(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     monkeypatch.setattr(
@@ -1034,8 +1009,8 @@ def test_llm_filter_is_skipped_when_disabled(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hits = [
-        _hit("https://example.com/a", "A"),
-        _hit("https://example.com/b", "B"),
+        search_hit("https://example.com/a", "A"),
+        search_hit("https://example.com/b", "B"),
     ]
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
@@ -1043,7 +1018,7 @@ def test_llm_filter_is_skipped_when_disabled(
     )
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: _snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
     monkeypatch.setattr(
         "app.orchestrator.select_relevant_hits",
@@ -1062,18 +1037,18 @@ def test_llm_filter_is_skipped_when_disabled(
     assert not [t for t in event_types if t.startswith("relevance.")]
 
 
-def test_llm_filter_is_skipped_for_a_single_hit(
+def test_llm_filter_is_skipped_for_a_singlesearch_hit(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
         lambda query, *, pageno=1, timeout_s=0.0: {
-            "results": [_hit("https://example.com/a", "A")]
+            "results": [search_hit("https://example.com/a", "A")]
         },
     )
     monkeypatch.setattr(
         "app.orchestrator.fetch_target_page",
-        lambda url, *, total_timeout_s=None: _snapshot(url),
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
     )
     monkeypatch.setattr(
         "app.orchestrator.select_relevant_hits",
@@ -1097,10 +1072,10 @@ def test_low_value_hits_are_dropped_before_the_llm(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     results = [
-        _hit("https://example.com/login", "Login"),
-        _hit("https://example.com/posts/a", "A"),
-        _hit("https://facebook.com/share?u=x", "Share"),
-        _hit("https://example.com/posts/b", "B"),
+        search_hit("https://example.com/login", "Login"),
+        search_hit("https://example.com/posts/a", "A"),
+        search_hit("https://facebook.com/share?u=x", "Share"),
+        search_hit("https://example.com/posts/b", "B"),
     ]
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
@@ -1112,7 +1087,7 @@ def test_low_value_hits_are_dropped_before_the_llm(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     candidates_seen: list[str] = []
@@ -1149,12 +1124,12 @@ def test_llm_filter_backfills_from_another_search_page(
 ) -> None:
     pages = {
         1: [
-            _hit("https://example.com/a", "A"),
-            _hit("https://example.com/b", "B"),
-            _hit("https://example.com/c", "C"),
-            _hit("https://example.com/d", "D"),
+            search_hit("https://example.com/a", "A"),
+            search_hit("https://example.com/b", "B"),
+            search_hit("https://example.com/c", "C"),
+            search_hit("https://example.com/d", "D"),
         ],
-        2: [_hit("https://example.com/e", "E")],
+        2: [search_hit("https://example.com/e", "E")],
     }
     search_calls: list[int] = []
 
@@ -1171,7 +1146,7 @@ def test_llm_filter_backfills_from_another_search_page(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     rounds: list[list[str]] = []
@@ -1214,10 +1189,10 @@ def test_only_max_results_pages_are_fetched(
     trace_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hits = [
-        _hit("https://example.com/a", "A"),
-        _hit("https://example.com/b", "B"),
-        _hit("https://example.com/c", "C"),
-        _hit("https://example.com/d", "D"),
+        search_hit("https://example.com/a", "A"),
+        search_hit("https://example.com/b", "B"),
+        search_hit("https://example.com/c", "C"),
+        search_hit("https://example.com/d", "D"),
     ]
     monkeypatch.setattr(
         "app.orchestrator.fetch_search_response",
@@ -1229,7 +1204,7 @@ def test_only_max_results_pages_are_fetched(
         url: str, *, total_timeout_s: float | None = None
     ) -> FetchOutcome:
         fetch_calls.append(url)
-        return _snapshot(url)
+        return page_snapshot(url)
 
     monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
     rounds: list[list[str]] = []
@@ -1268,3 +1243,137 @@ def test_llm_filter_is_enabled_by_configured_attributes(
     monkeypatch.setattr("app.relevance.LLM_API_KEY", "test-key")
     monkeypatch.setattr("app.relevance.LLM_MODEL", "")
     assert OrchestratorConfig.from_env().llm_filter_enabled is False
+
+
+def _two_host_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    hits = [
+        search_hit("https://a.example/one", "One"),
+        search_hit("https://b.example/two", "Two"),
+    ]
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": hits},
+    )
+
+
+def _tracked_fetch(
+    delays: dict[str, float],
+) -> tuple[Callable[..., FetchOutcome], dict[str, int]]:
+    """A fetch that records peak concurrency and finishes per-URL on a delay."""
+    lock = threading.Lock()
+    state = {"active": 0, "maximum": 0}
+
+    def fake_fetch(url: str, *, total_timeout_s: float | None = None) -> FetchOutcome:
+        with lock:
+            state["active"] += 1
+            state["maximum"] = max(state["maximum"], state["active"])
+        time.sleep(delays.get(url, 0.0))
+        with lock:
+            state["active"] -= 1
+        return page_snapshot(url)
+
+    return fake_fetch, state
+
+
+def test_batch_fetches_different_hosts_concurrently(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_host_search(monkeypatch)
+    fake_fetch, state = _tracked_fetch(
+        {"https://a.example/one": 0.2, "https://b.example/two": 0.2}
+    )
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = Orchestrator(_config(fetch_parallelism=2)).run(
+        uuid4(), ExtractRequest(query="q", max_results=2, max_pages=1)
+    )
+
+    assert response.counts.extracted == 2
+    assert state["maximum"] == 2
+
+
+def test_batch_serializes_a_shared_host(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits = [
+        search_hit("https://example.com/a", "A"),
+        search_hit("https://example.com/b", "B"),
+    ]
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": hits},
+    )
+    fake_fetch, state = _tracked_fetch(
+        {"https://example.com/a": 0.1, "https://example.com/b": 0.1}
+    )
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = Orchestrator(_config(fetch_parallelism=2)).run(
+        uuid4(), ExtractRequest(query="q", max_results=2, max_pages=1)
+    )
+
+    assert response.counts.extracted == 2
+    assert state["maximum"] == 1
+
+
+def test_batch_output_follows_hit_order_not_completion_order(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_host_search(monkeypatch)
+    fake_fetch, _ = _tracked_fetch(
+        {"https://a.example/one": 0.2, "https://b.example/two": 0.0}
+    )
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = Orchestrator(_config(fetch_parallelism=2)).run(
+        uuid4(), ExtractRequest(query="q", max_results=2, max_pages=1)
+    )
+
+    assert [page.requested_url for page in response.pages] == [
+        "https://a.example/one",
+        "https://b.example/two",
+    ]
+
+
+def test_rank_runs_before_the_max_results_cap(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hits = [search_hit(f"https://h{index}.example/{index}", f"H{index}") for index in range(8)]
+    hits[-1]["score"] = 9.0
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_search_response",
+        lambda query, *, pageno=1, timeout_s=0.0: {"results": hits},
+    )
+    fetch_calls: list[str] = []
+
+    def fake_fetch(
+        url: str, *, total_timeout_s: float | None = None
+    ) -> FetchOutcome:
+        fetch_calls.append(url)
+        return page_snapshot(url)
+
+    monkeypatch.setattr("app.orchestrator.fetch_target_page", fake_fetch)
+
+    response = Orchestrator(_config()).run(
+        uuid4(), ExtractRequest(query="q", max_results=5, max_pages=1)
+    )
+
+    assert len(fetch_calls) == 5
+    assert fetch_calls[0] == "https://h7.example/7"
+    assert response.counts.selected == 5
+
+
+def test_batch_is_capped_at_max_results(
+    trace_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_host_search(monkeypatch)
+    monkeypatch.setattr(
+        "app.orchestrator.fetch_target_page",
+        lambda url, *, total_timeout_s=None: page_snapshot(url),
+    )
+
+    response = Orchestrator(_config()).run(
+        uuid4(), ExtractRequest(query="q", max_results=1, max_pages=1)
+    )
+
+    assert [page.requested_url for page in response.pages] == ["https://a.example/one"]
