@@ -50,6 +50,7 @@ Everything is an environment variable with a default, so an empty environment wo
 | `DOMAIN_WAIT_S` | `10` | How long a request waits for a busy host before failing. |
 | `SEARXNG_URL` | `http://localhost:49731` | Where SearXNG listens. |
 | `TRACE_DB_PATH` | `data/traces.sqlite3` | Trace database location. |
+| `MAX_MARKDOWN_CHARS` | `100000` | Longest Markdown kept per fetched page. |
 | `MAX_MEDIA_DURATION_S` | `1200` | Longest video it will transcribe. |
 
 ## Tests

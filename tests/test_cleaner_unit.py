@@ -4,6 +4,7 @@ import pytest
 from trafilatura.deduplication import LRUCache
 
 from app.cleaner import (
+    MAX_MARKDOWN_CHARS,
     MESSAGES,
     CleanFailure,
     CleanSuccess,
@@ -342,20 +343,21 @@ def test_markdown_is_capped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "app.cleaner.extract", lambda filecontent, **kwargs: "x" * 30_000
+        "app.cleaner.extract",
+        lambda filecontent, **kwargs: "x" * (MAX_MARKDOWN_CHARS + 10_000),
     )
 
     outcome = clean_to_markdown("<html><body>text</body></html>", URL)
 
     assert isinstance(outcome, CleanSuccess)
-    assert len(outcome.markdown_content) == 20_000
-    assert outcome.markdown_bytes == 20_000
+    assert len(outcome.markdown_content) == MAX_MARKDOWN_CHARS
+    assert outcome.markdown_bytes == MAX_MARKDOWN_CHARS
 
 
 def test_cap_keeps_paragraph_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    raw = "a" * 19_000 + "\n\n" + "b" * 5_000
+    raw = "a" * (MAX_MARKDOWN_CHARS - 1_000) + "\n\n" + "b" * 5_000
 
     monkeypatch.setattr(
         "app.cleaner.extract", lambda filecontent, **kwargs: raw
@@ -364,7 +366,7 @@ def test_cap_keeps_paragraph_boundary(
     outcome = clean_to_markdown("<html><body>text</body></html>", URL)
 
     assert isinstance(outcome, CleanSuccess)
-    assert outcome.markdown_content == "a" * 19_000
+    assert outcome.markdown_content == "a" * (MAX_MARKDOWN_CHARS - 1_000)
 
 
 def test_postprocess_drops_footnote_links(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -11,7 +12,10 @@ from app.linkfilter import classify_link
 from app.timing import elapsed_ms
 from app.urls import is_valid_http_url
 
-MAX_MARKDOWN_CHARS = 20_000
+# A single article can run well past 20k characters; cutting there loses whole
+# sections. Keep a generous per-page cap and let the caller's model budget own
+# the final context limit.
+MAX_MARKDOWN_CHARS = int(os.getenv("MAX_MARKDOWN_CHARS", "100000"))
 MIN_MARKDOWN_CHARS = 200
 MAX_CHROME_PAGE_CHARS = 1_000
 MAX_CHROME_LINE_RATIO = 0.5
